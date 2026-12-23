@@ -1222,6 +1222,102 @@ struct MuseNoiseConn {
   stream_errors: HashMap<u64, String>,
 }
 
+fn extract_muse_daemon_payload_bytes(
+  bytes: Vec<u8>,
+  max_bytes: usize,
+) -> Option<(Vec<u8>, Option<String>)> {
+  if bytes.is_empty() {
+    return None;
+  }
+  if bytes.first().copied() == Some(b'{') {
+    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+      let inner = val.get("result").unwrap_or(&val);
+      let mime_opt = inner
+        .get("mime_type")
+        .or_else(|| inner.get("content_type"))
+        .or_else(|| val.get("mime_type"))
+        .or_else(|| val.get("content_type"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+      let encoding = inner
+        .get("encoding")
+        .or_else(|| val.get("encoding"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+      if let Some(b64) = inner
+        .get("data_base64")
+        .or_else(|| inner.get("content_base64"))
+        .or_else(|| val.get("data_base64"))
+        .or_else(|| val.get("content_base64"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        let pure_b64 = b64
+          .strip_prefix("data:")
+          .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+          .unwrap_or(b64);
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
+          if !decoded.is_empty() && decoded.len() <= max_bytes {
+            let detected = detect_mime_from_magic(&decoded)
+              .map(ToString::to_string)
+              .or(mime_opt);
+            return Some((decoded, detected));
+          }
+        }
+      }
+      if let Some(raw_text) = inner
+        .get("content")
+        .or_else(|| inner.get("data"))
+        .or_else(|| val.get("content"))
+        .or_else(|| val.get("data"))
+        .and_then(|v| v.as_str())
+      {
+        if !raw_text.is_empty() {
+          let is_explicit_b64 = encoding.as_deref() == Some("base64");
+          let is_explicit_text = matches!(
+            encoding.as_deref(),
+            Some("utf8") | Some("utf-8") | Some("text")
+          );
+          let looks_plain_text = raw_text.contains('<')
+            || raw_text.contains('\n')
+            || raw_text.contains('\r')
+            || raw_text.contains('{')
+            || raw_text.contains(' ');
+          if is_explicit_text || (!is_explicit_b64 && looks_plain_text) {
+            let raw_bytes = raw_text.as_bytes();
+            if raw_bytes.len() <= max_bytes {
+              return Some((raw_bytes.to_vec(), mime_opt));
+            }
+            return None;
+          }
+          let trimmed = raw_text.trim();
+          let pure_b64 = trimmed
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+            .unwrap_or(trimmed);
+          if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
+            if !decoded.is_empty() && decoded.len() <= max_bytes {
+              let detected = detect_mime_from_magic(&decoded)
+                .map(ToString::to_string)
+                .or(mime_opt);
+              return Some((decoded, detected));
+            }
+          }
+          if !is_explicit_b64 && raw_text.len() <= max_bytes {
+            return Some((raw_text.as_bytes().to_vec(), mime_opt));
+          }
+        }
+      }
+    }
+  }
+  if bytes.len() <= max_bytes {
+    let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
+    return Some((bytes, detected));
+  }
+  None
+}
+
 impl MuseNoiseConn {
   fn alloc_stream_id(&mut self) -> u64 {
     let id = self.next_stream_id;
@@ -1657,47 +1753,14 @@ impl MuseNoiseConn {
     cand_paths.retain(|p| seen_cand_paths.insert(p.clone()));
 
     let extract_payload_bytes = |bytes: Vec<u8>| -> Option<(Vec<u8>, Option<String>)> {
-      if bytes.is_empty() {
-        return None;
-      }
-      if bytes.first().copied() == Some(b'{') {
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-          let mime_opt = val
-            .get("mime_type")
-            .or_else(|| val.get("content_type"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-          if let Some(b64) = val
-            .get("data_base64")
-            .or_else(|| val.get("content_base64"))
-            .or_else(|| val.get("content"))
-            .or_else(|| val.get("data"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-          {
-            let pure_b64 = b64
-              .strip_prefix("data:")
-              .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
-              .unwrap_or(b64);
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
-              if !decoded.is_empty() && decoded.len() <= max_bytes {
-                let detected = detect_mime_from_magic(&decoded)
-                  .map(ToString::to_string)
-                  .or(mime_opt);
-                return Some((decoded, detected));
-              }
-            }
-          }
-        }
-      }
-      if bytes.len() <= max_bytes {
-        let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
-        return Some((bytes, detected));
-      }
-      None
+      extract_muse_daemon_payload_bytes(bytes, max_bytes)
     };
 
+    let total_timeout = if max_bytes > 50 * 1024 * 1024 {
+      Duration::from_secs(300)
+    } else {
+      Duration::from_secs(180)
+    };
     for cand_rel in &cand_paths {
       let encoded_rel = cand_rel
         .split('/')
@@ -1719,7 +1782,7 @@ impl MuseNoiseConn {
           &raw_endpoint,
           &[],
           Duration::from_secs(35),
-          Duration::from_secs(180),
+          total_timeout,
         )
         .await
       {
@@ -1750,7 +1813,7 @@ impl MuseNoiseConn {
             "/fs/read",
             read_body.as_bytes(),
             Duration::from_secs(35),
-            Duration::from_secs(180),
+            total_timeout,
           )
           .await
         {
@@ -1796,6 +1859,65 @@ impl MuseNoiseConn {
     }
 
     None
+  }
+
+  async fn fetch_daemon_raw_only(
+    &mut self,
+    raw_path: &str,
+    max_bytes: usize,
+  ) -> Option<Vec<u8>> {
+    let rel = normalize_muse_daemon_rel_path(raw_path)?;
+    let encoded_rel = rel
+      .split('/')
+      .filter(|seg| !seg.is_empty())
+      .map(percent_encode_path_segment)
+      .collect::<Vec<_>>()
+      .join("/");
+    if encoded_rel.is_empty() {
+      return None;
+    }
+    let raw_endpoint = format!("/fs/raw/{encoded_rel}");
+    match self
+      .unary_raw_with_idle_timeout(
+        SERVICE_DAEMON,
+        "GET",
+        &raw_endpoint,
+        &[],
+        Duration::from_secs(20),
+        Duration::from_secs(45),
+      )
+      .await
+    {
+      Ok((st, bytes)) if (200..300).contains(&st) => {
+        extract_muse_daemon_payload_bytes(bytes, max_bytes).map(|(b, _)| b)
+      }
+      Ok((404, _)) => None,
+      Ok(_) => {
+        let abs_fs_path = format!("/{rel}");
+        for candidate_path in [&abs_fs_path, &rel] {
+          let read_body = serde_json::json!({ "path": candidate_path }).to_string();
+          if let Ok((st, bytes)) = self
+            .unary_raw_with_idle_timeout(
+              SERVICE_DAEMON,
+              "POST",
+              "/fs/read",
+              read_body.as_bytes(),
+              Duration::from_secs(20),
+              Duration::from_secs(45),
+            )
+            .await
+          {
+            if (200..300).contains(&st) {
+              if let Some((b, _)) = extract_muse_daemon_payload_bytes(bytes, max_bytes) {
+                return Some(b);
+              }
+            }
+          }
+        }
+        None
+      }
+      Err(_) => None,
+    }
   }
 
   async fn fetch_all_pending_approvals(&mut self) -> Vec<DirectApprovalRequest> {
@@ -2225,7 +2347,10 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
         .get("server_presentation")
         .and_then(|sp| sp.get("decision_options"))
         .and_then(|v| v.as_array())
-    });
+    })
+    .or_else(|| item.get("allowed_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("available_decisions").and_then(|v| v.as_array()))
+    .or_else(|| item.get("actions").and_then(|v| v.as_array()));
   if let Some(arr) = raw_opts {
     for opt in arr {
       if let Some(kind) = opt
@@ -2292,10 +2417,43 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     .or_else(|| item.get("expected_message_revision"))
     .and_then(|v| v.as_i64());
 
-  let hint_parts: Vec<&str> = ["approval_type", "tool_name", "action_type"]
+  let mut hint_parts: Vec<String> = ["approval_type", "tool_name", "action_type"]
     .into_iter()
-    .filter_map(|k| item.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()))
+    .filter_map(|k| {
+      item
+        .get(k)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    })
     .collect();
+  if item
+    .get("credential_selection_required")
+    .or_else(|| item.get("credentialSelectionRequired"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+  {
+    hint_parts.push("credential_selection_required".to_string());
+  }
+  if item
+    .get("requires_vault_preapproval")
+    .or_else(|| item.get("vault_preapproval"))
+    .and_then(|v| v.as_bool())
+    == Some(true)
+    || item.get("vault_preapproval").is_some_and(|v| v.is_object())
+  {
+    hint_parts.push("vault_preapproval".to_string());
+  }
+  if let Some(conn_slug) = item
+    .get("connector_slug")
+    .or_else(|| item.get("connector"))
+    .and_then(|v| v.as_str())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  {
+    hint_parts.push(conn_slug.to_string());
+  }
   let display_hint = if hint_parts.is_empty() {
     None
   } else {
@@ -2640,8 +2798,16 @@ async fn upload_muse_attachments(
     };
     let rel_path = build_muse_upload_rel_path(&att.name, idx);
 
-    if att.data_base64.trim().is_empty() {
-      if let Some(local_p) = att.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(local_p) = att
+      .local_path
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+    {
+      let prefer_local_stream = att.data_base64.trim().is_empty()
+        || !mime.starts_with("image/")
+        || att.size > MUSE_INLINE_SINGLE_IMAGE_MAX;
+      if prefer_local_stream {
         #[cfg(desktop)]
         {
           upload_muse_local_file(conn, &rel_path, &att.name, local_p).await?;
@@ -2654,7 +2820,7 @@ async fn upload_muse_attachments(
           continue;
         }
         #[cfg(not(desktop))]
-        {
+        if att.data_base64.trim().is_empty() {
           let _ = local_p;
           return Err(format!("移动端无法直接读取本地路径附件「{}」", att.name));
         }
@@ -2705,7 +2871,6 @@ async fn connect_muse_noise_with_refresh(
   cookie_header: &str,
   force_refresh_first: bool,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut connected_ws = None;
   let mut last_ws_err = None;
   for attempt in 0..3 {
     if attempt > 0 {
@@ -2755,88 +2920,134 @@ async fn connect_muse_noise_with_refresh(
       }
     };
 
-    match tokio::time::timeout(
+    let mut ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
     )
     .await
     {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
-      }
+      Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
         last_ws_err = Some(format!("Muse Noise WS 连接失败: {e}"));
+        continue;
       }
       Err(_) => {
         last_ws_err = Some("Muse Noise WS 连接超时".to_string());
+        continue;
       }
+    };
+
+    let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+    let keypair = match builder.generate_keypair() {
+      Ok(kp) => kp,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
+    };
+    let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
+      Ok(h) => h,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
+    };
+
+    let mut buf = vec![0u8; 65535];
+    let len1 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
+    };
+    if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg1 发送失败".to_string());
+      continue;
     }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let msg2 = loop {
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      if remaining.is_zero() {
+        last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+        break None;
+      }
+      match tokio::time::timeout(remaining, ws.next()).await {
+        Ok(Some(Ok(Message::Binary(b)))) => break Some(b),
+        Ok(Some(Ok(Message::Ping(p)))) => {
+          if ws.send(Message::Pong(p)).await.is_err() {
+            last_ws_err = Some("Muse Noise Msg2 Ping 回复失败".to_string());
+            break None;
+          }
+        }
+        Ok(Some(Ok(Message::Pong(_)))) => continue,
+        Ok(Some(Ok(Message::Close(_)))) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（连接已关闭）".to_string());
+          break None;
+        }
+        Ok(Some(Ok(_))) => continue,
+        Ok(Some(Err(e))) => {
+          last_ws_err = Some(format!("Muse Noise Msg2 读取失败: {e}"));
+          break None;
+        }
+        Ok(None) => {
+          last_ws_err = Some("Muse Noise Msg2 读取失败（流结束）".to_string());
+          break None;
+        }
+        Err(_) => {
+          last_ws_err = Some("Muse Noise Msg2 读取超时".to_string());
+          break None;
+        }
+      }
+    };
+    let Some(msg2) = msg2 else {
+      let _ = ws.close(None).await;
+      continue;
+    };
+
+    let len2 = match hs.read_message(&msg2, &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg2 解密失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    let payload2 = &buf[..len2];
+    if payload2.windows(12).any(|w| w == b"confidential") {
+      return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
+    }
+
+    let len3 = match hs.write_message(&[], &mut buf) {
+      Ok(n) => n,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise Msg3 失败: {e}"));
+        let _ = ws.close(None).await;
+        continue;
+      }
+    };
+    if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
+      last_ws_err = Some("Muse Noise Msg3 发送失败".to_string());
+      continue;
+    }
+
+    let transport = match hs.into_stateless_transport_mode() {
+      Ok(t) => t,
+      Err(e) => {
+        last_ws_err = Some(format!("Noise 切换传输态失败: {e}"));
+        continue;
+      }
+    };
+
+    return ProtocolOutcome::Ok(MuseNoiseConn {
+      ws,
+      transport,
+      send_nonce: 0,
+      recv_nonce: 0,
+      assemblies: HashMap::new(),
+      next_stream_id: 2,
+      stream_line_bufs: HashMap::new(),
+      queued_sub_lines: VecDeque::new(),
+      ended_stream_ids: HashSet::new(),
+      stream_errors: HashMap::new(),
+    });
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
-    );
-  };
-
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 密钥生成失败: {e}")),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 初始化失败: {e}")),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len1].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg1 发送失败".to_string());
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(15), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Muse Noise Msg2 读取失败".to_string()),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 解密失败: {e}")),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("Muse CVM 机密实例需走网页端".to_string());
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 失败: {e}")),
-  };
-  if ws.send(Message::Binary(buf[..len3].to_vec().into())).await.is_err() {
-    return ProtocolOutcome::FallbackWebView("Muse Noise Msg3 发送失败".to_string());
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
-    Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise 切换传输态失败: {e}")),
-  };
-
-  ProtocolOutcome::Ok(MuseNoiseConn {
-    ws,
-    transport,
-    send_nonce: 0,
-    recv_nonce: 0,
-    assemblies: HashMap::new(),
-    next_stream_id: 2,
-    stream_line_bufs: HashMap::new(),
-    queued_sub_lines: VecDeque::new(),
-    ended_stream_ids: HashSet::new(),
-    stream_errors: HashMap::new(),
-  })
+  ProtocolOutcome::FallbackWebView(
+    last_ws_err.unwrap_or_else(|| "Muse Noise WS 连接失败".to_string()),
+  )
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {
@@ -4100,9 +4311,11 @@ async fn resolve_muse_media_candidates(
       }
       MuseMediaSource::DaemonPath(path) => {
         let max_bytes = if cand.kind == "image" {
-          12 * 1024 * 1024
+          15 * 1024 * 1024
+        } else if cand.kind == "video" {
+          200 * 1024 * 1024
         } else {
-          25 * 1024 * 1024
+          50 * 1024 * 1024
         };
         if let Some((bytes, detected_mime)) = conn
           .fetch_daemon_file_bytes(&path, max_bytes, cand.kind == "image")
@@ -4120,12 +4333,52 @@ async fn resolve_muse_media_candidates(
           } else {
             refined_kind
           };
-          let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-          let data_url = format!("data:{mime};base64,{b64}");
-          if !state.media.iter().any(|existing| existing.url == data_url) {
+          let byte_len = bytes.len() as u64;
+          let media_url = if bytes.len() > 15 * 1024 * 1024 {
+            let raw_ext = cand
+              .name
+              .as_deref()
+              .and_then(|n| n.rsplit_once('.').map(|(_, e)| e))
+              .or_else(|| path.split(['?', '#']).next().and_then(|p| p.rsplit_once('.').map(|(_, e)| e)))
+              .or_else(|| match mime.to_ascii_lowercase().as_str() {
+                "video/mp4" => Some("mp4"),
+                "video/webm" => Some("webm"),
+                "video/quicktime" => Some("mov"),
+                "image/png" => Some("png"),
+                "image/jpeg" => Some("jpg"),
+                "image/webp" => Some("webp"),
+                "audio/mpeg" => Some("mp3"),
+                "audio/wav" => Some("wav"),
+                _ => None,
+              })
+              .map(|e| {
+                let clean: String = e
+                  .chars()
+                  .filter(|c| c.is_ascii_alphanumeric())
+                  .take(8)
+                  .collect();
+                if clean.is_empty() { "bin".to_string() } else { clean.to_ascii_lowercase() }
+              })
+              .unwrap_or_else(|| "bin".to_string());
+            let tmp_name = format!(
+              "diehao-muse-media-{}.{raw_ext}",
+              uuid::Uuid::new_v4().simple()
+            );
+            let tmp_path = std::env::temp_dir().join(&tmp_name);
+            if std::fs::write(&tmp_path, &bytes).is_ok() {
+              format!("muse-temp://{tmp_name}")
+            } else {
+              let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+              format!("data:{mime};base64,{b64}")
+            }
+          } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            format!("data:{mime};base64,{b64}")
+          };
+          if !state.media.iter().any(|existing| existing.url == media_url) {
             state.media.push(GroupMediaAttachment {
               kind: final_kind,
-              url: data_url,
+              url: media_url,
               mime_type: Some(mime),
               name: cand.name.or_else(|| {
                 path
@@ -4137,7 +4390,7 @@ async fn resolve_muse_media_candidates(
               }),
               local_path: None,
               text_preview: None,
-              size_bytes: Some(bytes.len() as u64),
+              size_bytes: Some(byte_len),
               sync_blob_sha256: None,
             });
           }
@@ -4337,6 +4590,12 @@ fn muse_history_turn<'a>(
   muse_history_entries_sorted(hist_val)
     .into_iter()
     .filter(|e| {
+      let ev_name = muse_event_name(e);
+      if ev_name == "delta.presentation" {
+        return muse_field(e, "host_message_id")
+          .or_else(|| muse_field(e, "message_id"))
+          .is_some_and(|id| ids.contains(id));
+      }
       history_entry_role(e) == "assistant"
         && muse_field(e, "message_id")
           .or_else(|| muse_field(e, "id"))
@@ -4390,6 +4649,7 @@ fn extract_muse_media_from_entries(entries: &[&Value]) -> Vec<MuseMediaCandidate
   filter_out_muse_uploaded_candidates(out, &HashSet::new())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn extract_current_turn_history_media_candidates(
   hist_val: &Value,
   sent_node_id: &str,
@@ -4434,7 +4694,319 @@ fn extract_muse_value_text(val: &Value) -> Option<String> {
   None
 }
 
-fn extract_muse_reply_text_from_entries(entries: &[&Value]) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MuseWidgetReplacement {
+  Options(Vec<String>),
+  Text(String),
+  Empty,
+}
+
+fn muse_widget_is_interactive(rep: &MuseWidgetReplacement) -> bool {
+  matches!(rep, MuseWidgetReplacement::Options(_))
+}
+
+fn muse_clean_single_line(s: &str) -> String {
+  s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn muse_parse_json_or_clone(v: &Value) -> Option<Value> {
+  if v.is_object() || v.is_array() {
+    return Some(v.clone());
+  }
+  v.as_str()
+    .map(str::trim)
+    .filter(|s| s.starts_with('{') || s.starts_with('['))
+    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+}
+
+fn parse_muse_widget_entry(entry: &Value) -> Option<(String, MuseWidgetReplacement)> {
+  let payload = entry.get("payload").filter(|v| v.is_object()).unwrap_or(entry);
+  let widget_id = [
+    payload.get("widget_id"),
+    entry.get("widget_id"),
+    payload.get("presentation_id"),
+    entry.get("presentation_id"),
+    payload.get("id"),
+    entry.get("id"),
+    payload.get("message_id"),
+    entry.get("message_id"),
+  ]
+  .into_iter()
+  .flatten()
+  .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))?
+  .to_string();
+
+  let data_val = payload
+    .get("data")
+    .and_then(muse_parse_json_or_clone)
+    .or_else(|| entry.get("data").and_then(muse_parse_json_or_clone))
+    .unwrap_or(Value::Null);
+  let kind = payload
+    .get("kind")
+    .or_else(|| entry.get("kind"))
+    .or_else(|| data_val.get("kind"))
+    .and_then(Value::as_str)
+    .map(|s| s.trim().to_ascii_lowercase())
+    .unwrap_or_default();
+
+  if matches!(kind.as_str(), "option" | "options" | "choice" | "choices" | "quick_reply" | "quick_replies") {
+    let opt_arr = data_val
+      .get("options")
+      .or_else(|| data_val.get("choices"))
+      .or_else(|| data_val.get("buttons"))
+      .or_else(|| data_val.get("items"))
+      .and_then(Value::as_array);
+    if let Some(arr) = opt_arr {
+      let mut opts = Vec::new();
+      let mut seen = HashSet::new();
+      for item in arr {
+        let label = item
+          .as_str()
+          .or_else(|| item.get("label").and_then(Value::as_str))
+          .or_else(|| item.get("text").and_then(Value::as_str))
+          .or_else(|| item.get("title").and_then(Value::as_str))
+          .or_else(|| item.get("value").and_then(Value::as_str));
+        if let Some(raw) = label {
+          let clean = muse_clean_single_line(raw);
+          if !clean.is_empty() && seen.insert(clean.clone()) {
+            opts.push(clean);
+          }
+        }
+      }
+      if !opts.is_empty() {
+        return Some((widget_id, MuseWidgetReplacement::Options(opts)));
+      }
+    }
+  }
+
+  if kind == "image_options" {
+    if let Some(arr) = data_val.get("images").and_then(Value::as_array) {
+      let mut opts = Vec::new();
+      let mut seen = HashSet::new();
+      for item in arr {
+        if let Some(raw) = item
+          .get("label")
+          .or_else(|| item.get("title"))
+          .or_else(|| item.get("caption"))
+          .or_else(|| item.get("name"))
+          .and_then(Value::as_str)
+        {
+          let clean = muse_clean_single_line(raw);
+          if !clean.is_empty() && seen.insert(clean.clone()) {
+            opts.push(clean);
+          }
+        }
+      }
+      if !opts.is_empty() {
+        return Some((widget_id, MuseWidgetReplacement::Options(opts)));
+      }
+    }
+  }
+
+  if matches!(kind.as_str(), "idea" | "idea_group" | "generic_list") {
+    let mut lines = Vec::new();
+    if let Some(title) = data_val.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+      lines.push(format!("**{title}**"));
+    }
+    if let Some(summary) = data_val.get("summary").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+      lines.push(summary.to_string());
+    }
+    for key in ["items", "ideas"] {
+      if let Some(arr) = data_val.get(key).and_then(Value::as_array) {
+        for item in arr {
+          let t = item.get("title").or_else(|| item.get("name")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+          let s = item.get("summary").or_else(|| item.get("description")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+          if !t.is_empty() && !s.is_empty() {
+            lines.push(format!("- **{t}**：{s}"));
+          } else if !t.is_empty() {
+            lines.push(format!("- {t}"));
+          } else if !s.is_empty() {
+            lines.push(format!("- {s}"));
+          }
+        }
+      }
+    }
+    if !lines.is_empty() {
+      return Some((widget_id, MuseWidgetReplacement::Text(lines.join("\n"))));
+    }
+  }
+
+  if matches!(kind.as_str(), "text_with_button" | "complimentary_subscription") {
+    let box_obj = data_val
+      .get("textWithButton")
+      .or_else(|| data_val.get("text_with_button"))
+      .unwrap_or(&data_val);
+    let body = box_obj
+      .get("text")
+      .or_else(|| box_obj.get("body"))
+      .or_else(|| box_obj.get("title"))
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .unwrap_or("");
+    let btn_obj = box_obj.get("button").unwrap_or(box_obj);
+    let btn_label = btn_obj
+      .get("label")
+      .or_else(|| btn_obj.get("buttonLabel"))
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .unwrap_or("");
+    let btn_url = btn_obj
+      .get("url")
+      .or_else(|| btn_obj.get("buttonUrl"))
+      .and_then(Value::as_str)
+      .map(str::trim)
+      .unwrap_or("");
+    let mut parts = Vec::new();
+    if !body.is_empty() {
+      parts.push(body.to_string());
+    }
+    if !btn_label.is_empty() {
+      if !btn_url.is_empty() {
+        parts.push(format!("[{btn_label}]({btn_url})"));
+      } else {
+        parts.push(btn_label.to_string());
+      }
+    }
+    if !parts.is_empty() {
+      return Some((widget_id, MuseWidgetReplacement::Text(parts.join("\n"))));
+    }
+  }
+
+  let fallback = [
+    data_val.get("markdown"),
+    data_val.get("fallback_text"),
+    data_val.get("fallbackText"),
+    payload.get("display_text"),
+    entry.get("display_text"),
+    payload.get("reply_to_text"),
+    entry.get("reply_to_text"),
+    data_val.get("display_text"),
+    data_val.get("reply_to_text"),
+    data_val.get("title"),
+    data_val.get("name"),
+  ]
+  .into_iter()
+  .flatten()
+  .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()));
+
+  if let Some(txt) = fallback {
+    if !txt.contains("[[hatch_widget:") {
+      return Some((widget_id, MuseWidgetReplacement::Text(txt.to_string())));
+    }
+  }
+
+  if !kind.is_empty() || payload.get("widget_id").is_some() || entry.get("widget_id").is_some() {
+    return Some((widget_id, MuseWidgetReplacement::Empty));
+  }
+  None
+}
+
+fn collect_muse_widgets_from_value(
+  val: &Value,
+  out: &mut HashMap<String, MuseWidgetReplacement>,
+) -> bool {
+  let mut changed = false;
+  let mut insert_one = |candidate: &Value| {
+    if let Some((wid, rep)) = parse_muse_widget_entry(candidate) {
+      let replace = match out.get(&wid) {
+        None => true,
+        Some(MuseWidgetReplacement::Empty) => !matches!(rep, MuseWidgetReplacement::Empty),
+        Some(MuseWidgetReplacement::Text(_)) => matches!(rep, MuseWidgetReplacement::Options(_)),
+        Some(MuseWidgetReplacement::Options(_)) => false,
+      };
+      if replace {
+        out.insert(wid, rep);
+        changed = true;
+      }
+    }
+  };
+  let payload = val.get("payload").filter(|v| v.is_object()).unwrap_or(val);
+  let ev_name = muse_event_name(val);
+  if ev_name == "delta.presentation"
+    || val.get("widget_id").is_some()
+    || payload.get("widget_id").is_some()
+  {
+    insert_one(val);
+  }
+  for container in [val, payload] {
+    for key in ["widgets", "presentations"] {
+      if let Some(arr) = container.get(key).and_then(Value::as_array) {
+        for item in arr {
+          insert_one(item);
+        }
+      } else if let Some(obj) = container.get(key).and_then(Value::as_object) {
+        for (k, v) in obj {
+          if let Some(mut v_obj) = v.as_object().cloned() {
+            v_obj.entry("widget_id".to_string()).or_insert_with(|| Value::String(k.clone()));
+            insert_one(&Value::Object(v_obj));
+          }
+        }
+      }
+    }
+  }
+  changed
+}
+
+fn format_muse_widget_replacement(rep: &MuseWidgetReplacement) -> String {
+  match rep {
+    MuseWidgetReplacement::Options(opts) if !opts.is_empty() => {
+      let body = opts
+        .iter()
+        .map(|o| format!("- {o}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+      format!("\n[[muse_options]]\n{body}\n[[/muse_options]]\n")
+    }
+    MuseWidgetReplacement::Text(txt) => txt.clone(),
+    _ => String::new(),
+  }
+}
+
+fn apply_muse_widget_replacements(
+  text: &str,
+  widgets: &HashMap<String, MuseWidgetReplacement>,
+  strip_unresolved: bool,
+) -> String {
+  if !text.contains("[[hatch_widget:") {
+    return text.to_string();
+  }
+  let mut out = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(start) = rest.find("[[hatch_widget:") {
+    out.push_str(&rest[..start]);
+    let after_prefix = &rest[start + "[[hatch_widget:".len()..];
+    if let Some(end) = after_prefix.find("]]") {
+      let wid = after_prefix[..end].trim();
+      if let Some(rep) = widgets.get(wid) {
+        out.push_str(&format_muse_widget_replacement(rep));
+      } else if !strip_unresolved {
+        out.push_str(&rest[start..start + "[[hatch_widget:".len() + end + 2]);
+      }
+      rest = &after_prefix[end + 2..];
+    } else {
+      if !strip_unresolved {
+        out.push_str(&rest[start..]);
+      }
+      rest = "";
+      break;
+    }
+  }
+  out.push_str(rest);
+  let mut normalized = out;
+  while normalized.contains("\n\n\n") {
+    normalized = normalized.replace("\n\n\n", "\n\n");
+  }
+  normalized.trim().to_string()
+}
+
+fn extract_muse_reply_text_from_entries_with_options(
+  entries: &[&Value],
+  strip_unresolved_widgets: bool,
+) -> String {
+  let mut widgets: HashMap<String, MuseWidgetReplacement> = HashMap::new();
+  for entry in entries {
+    collect_muse_widgets_from_value(entry, &mut widgets);
+  }
   let mut chunks: Vec<String> = Vec::new();
   for entry in entries {
     let payload = entry.get("payload").unwrap_or(entry);
@@ -4455,7 +5027,12 @@ fn extract_muse_reply_text_from_entries(entries: &[&Value]) -> String {
       }
     }
   }
-  chunks.join("\n\n")
+  let joined = chunks.join("\n\n");
+  apply_muse_widget_replacements(&joined, &widgets, strip_unresolved_widgets)
+}
+
+fn extract_muse_reply_text_from_entries(entries: &[&Value]) -> String {
+  extract_muse_reply_text_from_entries_with_options(entries, true)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -4509,14 +5086,28 @@ async fn merge_studio_history_into_stream_state(
   state: &mut MuseStreamState,
   progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-  let entries = muse_studio_history_turn(hist_val, &state.sent_node_id);
+  let mut entries = if !state.sent_node_id.trim().is_empty() {
+    muse_studio_history_turn(hist_val, &state.sent_node_id)
+  } else if let Some(base_seq) = state.baseline_history_seq {
+    muse_history_entries_after_seq(hist_val, base_seq)
+  } else {
+    Vec::new()
+  };
+  if entries.is_empty()
+    && state.sent_node_id.trim().is_empty()
+    && state.baseline_history_seq.is_none()
+    && state.session_id.is_some()
+    && muse_awaiting_expected_media(state)
+  {
+    entries = muse_studio_latest_history_turn(hist_val);
+  }
   for entry in &entries {
+    collect_muse_widgets_from_value(entry, &mut state.widgets);
     if let Some(mid) = muse_field(entry, "message_id").or_else(|| muse_field(entry, "id")) {
       state.seen_message_ids.insert(mid.to_string());
     }
   }
-  let (hist_text, hist_cands) =
-    collect_studio_history_candidates_and_text(hist_val, &state.sent_node_id);
+  let (hist_text, hist_cands) = collect_studio_candidates_and_text_from_entries(entries);
   let mut updated = false;
   if !hist_text.trim().is_empty() {
     for para in hist_text
@@ -4542,7 +5133,7 @@ async fn merge_studio_history_into_stream_state(
   if updated {
     state.last_meaningful_event_at = Instant::now();
   }
-  muse_state_has_expected_media(state)
+  !muse_awaiting_expected_media(state)
 }
 
 async fn poll_studio_history_into_stream_state(
@@ -4552,23 +5143,16 @@ async fn poll_studio_history_into_stream_state(
   state: &mut MuseStreamState,
   progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> bool {
-  if state.sent_node_id.trim().is_empty() {
+  if state.sent_node_id.trim().is_empty() && state.baseline_history_seq.is_none() {
     return false;
   }
-  let Some(sid) = state
-    .session_id
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-  else {
-    return false;
-  };
-  let hist_path = muse_history_path_with_limit(Some(sid), 60);
+  let hist_path = muse_history_path_with_limit(state.session_id.as_deref(), 60);
   let mut hist_res = conn
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(10))
     .await;
   if hist_res.is_err()
-    && reconnect_and_resubscribe_muse(conn, proxy_url, cookie_header, Some(sid)).await
+    && reconnect_and_resubscribe_muse(conn, proxy_url, cookie_header, state.session_id.as_deref())
+      .await
   {
     hist_res = conn
       .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(10))
@@ -4594,7 +5178,7 @@ fn muse_history_entries_after_seq<'a>(hist_val: &'a Value, min_seq: i64) -> Vec<
   muse_history_entries_sorted(hist_val)
     .into_iter()
     .filter(|e| {
-      history_entry_role(e) == "assistant"
+      (history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation")
         && e.get("seq").and_then(Value::as_i64).is_some_and(|seq| seq > min_seq)
     })
     .collect()
@@ -4663,6 +5247,10 @@ async fn try_recover_muse_reply_from_history(
       if entries.is_empty() && state.baseline_history_seq.is_none() && has_seen {
         entries = muse_history_turn(&hist_val, "", Some(&state.seen_message_ids));
       }
+      collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
+      for entry in &entries {
+        collect_muse_widgets_from_value(entry, &mut state.widgets);
+      }
       let recovered = extract_muse_reply_text_from_entries(&entries);
       let rec_trim = recovered.trim();
       let cur_trim = state.reply_text.trim();
@@ -4679,6 +5267,13 @@ async fn try_recover_muse_reply_from_history(
           "[muse-stream] recovered reply from /chat/history len={}",
           state.reply_text.len()
         );
+      }
+      let before_widget_len = state.reply_text.len();
+      refresh_muse_reply_widgets(state, &None);
+      if state.reply_text.len() > before_widget_len {
+        state.saw_message_done = true;
+        state.last_meaningful_event_at = Instant::now();
+        recovered_any = true;
       }
       let hist_cands = extract_muse_media_from_entries(&entries);
       if !hist_cands.is_empty() {
@@ -4726,7 +5321,10 @@ async fn finalize_muse_reply_media(
       state.media.push(item);
     }
   }
-  let hist_path = if state.expected_media_kind.is_some() && !state.sent_node_id.trim().is_empty() {
+  let use_full_turn_window = !state.sent_node_id.trim().is_empty()
+    && (muse_effective_expected_media_kind(state).is_some()
+      || muse_text_promises_async_media(&state.reply_text));
+  let hist_path = if use_full_turn_window {
     muse_history_path_with_limit(state.session_id.as_deref(), 60)
   } else {
     muse_history_path(state.session_id.as_deref())
@@ -4736,14 +5334,28 @@ async fn finalize_muse_reply_media(
     .await
   {
     Ok((st, val)) if (200..300).contains(&st) => {
-      let hist_cands = if state.expected_media_kind.is_some() && !state.sent_node_id.trim().is_empty() {
+      let hist_entries = if use_full_turn_window {
+        muse_studio_history_turn(&val, &state.sent_node_id)
+      } else if !state.sent_node_id.trim().is_empty() || !state.seen_message_ids.is_empty() {
+        muse_history_turn(&val, &state.sent_node_id, Some(&state.seen_message_ids))
+      } else if let Some(base_seq) = state.baseline_history_seq {
+        muse_history_entries_after_seq(&val, base_seq)
+      } else {
+        muse_studio_latest_history_turn(&val)
+      };
+      for entry in &hist_entries {
+        collect_muse_widgets_from_value(entry, &mut state.widgets);
+      }
+      if state.reply_text.contains("[[hatch_widget:") {
+        collect_muse_widgets_from_value(&val, &mut state.widgets);
+        for entry in muse_history_entries_sorted(&val) {
+          collect_muse_widgets_from_value(entry, &mut state.widgets);
+        }
+      }
+      let hist_cands = if use_full_turn_window {
         collect_studio_history_candidates_and_text(&val, &state.sent_node_id).1
       } else {
-        extract_current_turn_history_media_candidates(
-          &val,
-          &state.sent_node_id,
-          &state.seen_message_ids,
-        )
+        extract_muse_media_from_entries(&hist_entries)
       };
       let cand_count = hist_cands.len();
       if !hist_cands.is_empty() {
@@ -4763,13 +5375,65 @@ async fn finalize_muse_reply_media(
     }
   }
   state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
+  state.reply_text = apply_muse_widget_replacements(&state.reply_text, &state.widgets, true);
+}
+
+fn cleanup_muse_temp_media(media: &[GroupMediaAttachment]) {
+  let temp_dir = std::env::temp_dir();
+  for item in media {
+    if let Some(raw_name) = item.url.trim().strip_prefix("muse-temp://") {
+      if raw_name.starts_with("diehao-muse-media-")
+        && !raw_name.contains('/')
+        && !raw_name.contains('\\')
+        && !raw_name.contains(':')
+        && !raw_name.contains("..")
+      {
+        let _ = std::fs::remove_file(temp_dir.join(raw_name));
+      }
+    }
+  }
+}
+
+struct MuseTempMediaVec(Vec<GroupMediaAttachment>);
+
+impl MuseTempMediaVec {
+  fn new() -> Self {
+    Self(Vec::new())
+  }
+
+  fn take(&mut self) -> Vec<GroupMediaAttachment> {
+    std::mem::take(&mut self.0)
+  }
+}
+
+impl std::ops::Deref for MuseTempMediaVec {
+  type Target = Vec<GroupMediaAttachment>;
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
+}
+
+impl std::ops::DerefMut for MuseTempMediaVec {
+  fn deref_mut(&mut self) -> &mut Self::Target {
+    &mut self.0
+  }
+}
+
+impl Drop for MuseTempMediaVec {
+  fn drop(&mut self) {
+    if !self.0.is_empty() {
+      cleanup_muse_temp_media(&self.0);
+    }
+  }
 }
 
 struct MuseStreamState {
   reply_text: String,
-  media: Vec<GroupMediaAttachment>,
+  media: MuseTempMediaVec,
   seen_media_keys: HashSet<String>,
   captured_candidates: Vec<MuseMediaCandidate>,
+  widgets: HashMap<String, MuseWidgetReplacement>,
+  prompt_hint: String,
   studio_no_thumb: bool,
   expected_media_kind: Option<String>,
   sent_node_id: String,
@@ -4814,6 +5478,9 @@ fn muse_candidate_matches_expected_kind(cand: &MuseMediaCandidate, expected: &st
   if is_muse_candidate_uploaded(cand) {
     return false;
   }
+  if expected.eq_ignore_ascii_case("any") {
+    return true;
+  }
   if cand.kind.trim().eq_ignore_ascii_case(expected) {
     return true;
   }
@@ -4829,15 +5496,14 @@ fn muse_candidate_matches_expected_kind(cand: &MuseMediaCandidate, expected: &st
   classified.eq_ignore_ascii_case(expected)
 }
 
-fn muse_state_has_expected_media(state: &MuseStreamState) -> bool {
-  let Some(expected) = state
-    .expected_media_kind
-    .as_deref()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-  else {
-    return true;
-  };
+fn muse_state_has_media_kind(state: &MuseStreamState, expected: &str) -> bool {
+  if expected.eq_ignore_ascii_case("any") {
+    return !state.media.is_empty()
+      || state
+        .captured_candidates
+        .iter()
+        .any(|c| !is_muse_candidate_uploaded(c));
+  }
   state
     .media
     .iter()
@@ -4848,15 +5514,135 @@ fn muse_state_has_expected_media(state: &MuseStreamState) -> bool {
       .any(|c| muse_candidate_matches_expected_kind(c, expected))
 }
 
+fn muse_state_has_expected_media(state: &MuseStreamState) -> bool {
+  let Some(expected) = state
+    .expected_media_kind
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  else {
+    return true;
+  };
+  muse_state_has_media_kind(state, expected)
+}
+
+pub(crate) fn muse_text_asks_user_choice(text: &str) -> bool {
+  let trimmed = text.trim();
+  if trimmed.is_empty() {
+    return false;
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if !lower.contains('？') && !lower.contains('?') {
+    return false;
+  }
+  const CHOICE_HINTS: &[&str] = &[
+    "哪种",
+    "哪一种",
+    "哪一个",
+    "哪个",
+    "点一个",
+    "选一个",
+    "选哪个",
+    "要不要",
+    "需要我",
+    "可以吗",
+    "确认一下",
+    "请告诉我",
+    "请提供",
+    "你想要",
+    "你想做",
+    "which ",
+    "would you like",
+    "do you want",
+    "pick one",
+    "choose ",
+  ];
+  CHOICE_HINTS.iter().any(|kw| lower.contains(kw))
+}
+
+pub(crate) fn muse_text_mentions_media_kind(text: &str) -> Option<&'static str> {
+  let lower = text.trim().to_ascii_lowercase();
+  if lower.is_empty() {
+    return None;
+  }
+  const VIDEO_HINTS: &[&str] = &[
+    "视频", "短片", "动画", "出片", "横屏", "竖屏", "1080p", "720p", "video", "clip", "movie",
+  ];
+  if VIDEO_HINTS.iter().any(|kw| lower.contains(kw)) {
+    return Some("video");
+  }
+  const IMAGE_HINTS: &[&str] = &[
+    "图片", "海报", "插画", "配图", "图像", "画一张", "照片", "封面图", "image", "picture",
+    "poster", "illustration",
+  ];
+  if IMAGE_HINTS.iter().any(|kw| lower.contains(kw)) {
+    return Some("image");
+  }
+  const AUDIO_HINTS: &[&str] = &["音频", "配音", "语音", "歌曲", "音乐", "audio", "song", "music"];
+  if AUDIO_HINTS.iter().any(|kw| lower.contains(kw)) {
+    return Some("audio");
+  }
+  None
+}
+
+fn muse_inferred_async_media_kind(state: &MuseStreamState) -> Option<&'static str> {
+  if state.expected_media_kind.is_some() {
+    return None;
+  }
+  let text = state.reply_text.trim();
+  if text.is_empty() {
+    return None;
+  }
+  if state.widgets.values().any(muse_widget_is_interactive)
+    || text.contains("[[muse_options]]")
+    || text.contains("[[hatch_widget:")
+  {
+    return None;
+  }
+  if muse_text_looks_like_refusal_or_error(text) || muse_text_asks_user_choice(text) {
+    return None;
+  }
+  if !muse_text_promises_async_media(text) {
+    return None;
+  }
+  muse_text_mentions_media_kind(text)
+    .or_else(|| muse_text_mentions_media_kind(&state.prompt_hint))
+}
+
+fn muse_effective_expected_media_kind(state: &MuseStreamState) -> Option<&str> {
+  state
+    .expected_media_kind
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or_else(|| muse_inferred_async_media_kind(state))
+}
+
 fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
-  state.expected_media_kind.is_some() && !muse_state_has_expected_media(state)
+  let text = state.reply_text.trim();
+  if !text.is_empty()
+    && (state.widgets.values().any(muse_widget_is_interactive)
+      || text.contains("[[muse_options]]")
+      || text.contains("[[hatch_widget:")
+      || muse_text_asks_user_choice(text)
+      || muse_text_looks_like_refusal_or_error(text))
+  {
+    return false;
+  }
+  if state.expected_media_kind.is_some() {
+    return !muse_state_has_expected_media(state);
+  }
+  if let Some(inferred) = muse_inferred_async_media_kind(state) {
+    return !muse_state_has_media_kind(state, inferred);
+  }
+  false
 }
 
 fn muse_can_arm_settle(state: &MuseStreamState) -> bool {
   muse_state_has_output(state) && !muse_awaiting_expected_media(state)
 }
 
-fn muse_text_promises_async_media(text: &str) -> bool {
+pub(crate) fn muse_text_promises_async_media(text: &str) -> bool {
   let lower = text.trim().to_ascii_lowercase();
   if lower.is_empty() {
     return false;
@@ -4867,10 +5653,21 @@ fn muse_text_promises_async_media(text: &str) -> bool {
     "生成完成后",
     "做好了发给你",
     "做好发给你",
+    "做好后发",
+    "做完发",
     "好了发给你",
+    "出片后",
+    "渲染完",
     "发到这里",
     "发到会话",
-    "直接把",
+    "直接生成",
+    "这就生成",
+    "这就去生成",
+    "马上去生成",
+    "我去生成",
+    "先去生成",
+    "给你生成",
+    "为你生成",
     "重新生成",
     "正在生成",
     "正在渲染",
@@ -4879,12 +5676,7 @@ fn muse_text_promises_async_media(text: &str) -> bool {
     "开始渲染",
     "生成中",
     "渲染中",
-    "处理中",
-    "已提交",
     "排队中",
-    "请稍等",
-    "请稍候",
-    "稍等",
     "稍后发",
     "generating",
     "rendering",
@@ -4892,13 +5684,12 @@ fn muse_text_promises_async_media(text: &str) -> bool {
     "i'll send",
     "once ready",
     "when it's ready",
-    "as soon as",
     "queued",
   ];
   KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
-fn muse_text_looks_like_refusal_or_error(text: &str) -> bool {
+pub(crate) fn muse_text_looks_like_refusal_or_error(text: &str) -> bool {
   let lower = text.trim().to_ascii_lowercase();
   if lower.is_empty() {
     return false;
@@ -5110,6 +5901,25 @@ async fn try_handle_muse_approval(
   .await
 }
 
+fn refresh_muse_reply_widgets(
+  state: &mut MuseStreamState,
+  progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) {
+  if state.widgets.is_empty() || !state.reply_text.contains("[[hatch_widget:") {
+    return;
+  }
+  let replaced = apply_muse_widget_replacements(&state.reply_text, &state.widgets, false);
+  if replaced != state.reply_text {
+    state.reply_text = replaced;
+    state.last_text_at = Instant::now();
+    if let Some(ref tx) = progress_tx {
+      let _ = tx.send(state.reply_text.clone());
+      state.last_emit_at = Instant::now();
+      state.last_emit_len = state.reply_text.len();
+    }
+  }
+}
+
 async fn process_muse_event_line(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
@@ -5145,9 +5955,19 @@ async fn process_muse_event_line(
         }
       }
     }
-    if state.origin_id.as_deref().zip(muse_origin(&ev)).is_some_and(|(a, b)| a != b)
-      || state.execution_id.as_deref().zip(muse_execution_id(&ev)).is_some_and(|(a, b)| a != b)
-      || muse_execution_id(&ev).is_some_and(|id| state.ignored_execution_ids.contains(id))
+    if muse_execution_id(&ev).is_some_and(|id| state.ignored_execution_ids.contains(id)) {
+      return None;
+    }
+    let ev_session_matches = match (state.session_id.as_deref(), muse_field(&ev, "session_id")) {
+      (Some(expected), Some(actual)) => expected == actual,
+      _ => true,
+    };
+    let allow_async_followup = ev_session_matches
+      && muse_awaiting_expected_media(state)
+      && (ev_low.starts_with("delta.") || ev_low == "message.assistant");
+    if !allow_async_followup
+      && (state.origin_id.as_deref().zip(muse_origin(&ev)).is_some_and(|(a, b)| a != b)
+        || state.execution_id.as_deref().zip(muse_execution_id(&ev)).is_some_and(|(a, b)| a != b))
     {
       return None;
     }
@@ -5411,7 +6231,24 @@ async fn process_muse_event_line(
       }
       None
     }
+    "delta.presentation" => {
+      if !is_subagent {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+        collect_muse_widgets_from_value(payload, &mut state.widgets);
+        refresh_muse_reply_widgets(state, progress_tx);
+      }
+      let extra_cands = collect_muse_media_candidates(&ev);
+      if !extra_cands.is_empty() {
+        eprintln!("[muse-media] event={} candidates={}", ev_name, extra_cands.len());
+        resolve_muse_media_candidates(conn, proxy_url, cookie_header, extra_cands, state).await;
+      }
+      None
+    }
     "delta.message_done" => {
+      if !is_subagent {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+        collect_muse_widgets_from_value(payload, &mut state.widgets);
+      }
       let mut msg_text = String::new();
       let mut media_candidates: Vec<MuseMediaCandidate> = Vec::new();
       for key in ["resources", "images", "files", "attachments", "media", "widgets"] {
@@ -5565,6 +6402,7 @@ async fn process_muse_event_line(
           state.last_emit_len = state.reply_text.len();
         }
       }
+      refresh_muse_reply_widgets(state, progress_tx);
       state.saw_message_done = true;
       state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
       state.cur_msg_has_text = false;
@@ -5645,8 +6483,12 @@ async fn process_muse_event_line(
       None
     }
     "message.assistant" => {
+      if !is_subagent {
+        collect_muse_widgets_from_value(&ev, &mut state.widgets);
+        collect_muse_widgets_from_value(payload, &mut state.widgets);
+      }
       let mut media_cands = Vec::new();
-      for key in ["resources", "images", "files", "attachments", "media"] {
+      for key in ["resources", "images", "files", "attachments", "media", "widgets"] {
         if let Some(v) = ev.get(key) {
           media_cands.extend(collect_muse_media_candidates(v));
         }
@@ -5681,6 +6523,7 @@ async fn process_muse_event_line(
       {
         append_muse_bubble_text(state, msg_id_owned.as_deref(), txt, progress_tx);
       }
+      refresh_muse_reply_widgets(state, progress_tx);
       state.saw_message_done = true;
       state.root_completed_bubbles = state.root_completed_bubbles.saturating_add(1);
       state.need_paragraph_sep = !state.reply_text.trim().is_empty();
@@ -5940,6 +6783,7 @@ async fn stream_muse_reply(
     cookie_header,
     sent_node_id,
     None,
+    None,
     progress_tx,
     ignored_approval_ids,
     chat_stream_id,
@@ -5948,18 +6792,20 @@ async fn stream_muse_reply(
   .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_muse_reply_with_session(
   conn: &mut MuseNoiseConn,
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   sent_node_id: String,
   session_id: Option<String>,
+  prompt_hint: Option<&str>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   ignored_approval_ids: HashSet<String>,
   chat_stream_id: Option<u64>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
 ) -> ProtocolOutcome<ProtocolReply> {
-  stream_muse_reply_core(
+  Box::pin(stream_muse_reply_core_ext(
     conn,
     proxy_url,
     cookie_header,
@@ -5969,10 +6815,13 @@ async fn stream_muse_reply_with_session(
     ignored_approval_ids,
     chat_stream_id,
     auto_approve,
-    360,
+    540,
     false,
     None,
-  )
+    None,
+    false,
+    prompt_hint,
+  ))
   .await
   .0
 }
@@ -6007,6 +6856,7 @@ async fn stream_muse_reply_core(
     expected_media_kind,
     None,
     false,
+    None,
   ))
   .await
 }
@@ -6027,6 +6877,7 @@ async fn stream_muse_reply_core_ext(
   expected_media_kind: Option<&str>,
   baseline_history_seq: Option<i64>,
   post_deny_resume: bool,
+  prompt_hint: Option<&str>,
 ) -> (ProtocolOutcome<ProtocolReply>, Vec<MuseMediaCandidate>) {
   let started_at = tokio::time::Instant::now();
   let hard_deadline = started_at + Duration::from_secs(hard_timeout_secs.max(60));
@@ -6057,9 +6908,11 @@ async fn stream_muse_reply_core_ext(
     };
   let mut state = MuseStreamState {
     reply_text: String::new(),
-    media: Vec::new(),
+    media: MuseTempMediaVec::new(),
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
+    widgets: HashMap::new(),
+    prompt_hint: prompt_hint.unwrap_or("").to_string(),
     studio_no_thumb,
     expected_media_kind: expected_media_kind
       .map(str::trim)
@@ -6166,6 +7019,25 @@ async fn stream_muse_reply_core_ext(
           return (res, state.captured_candidates);
         }
         if muse_can_arm_settle(&state) {
+          let cur_trim = state.reply_text.trim();
+          let looks_truncated = cur_trim.chars().count() < 40
+            || !matches!(
+              cur_trim.chars().last(),
+              Some('。' | '！' | '？' | '.' | '!' | '?' | '`' | ')' | '）' | ']' | '】' | '"' | '”')
+            );
+          if looks_truncated
+            && (!state.sent_node_id.trim().is_empty()
+              || state.baseline_history_seq.is_some()
+              || !state.seen_message_ids.is_empty())
+          {
+            let recovered =
+              try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+            if recovered {
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(state.reply_text.clone());
+              }
+            }
+          }
           finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
           eprintln!(
             "[muse-stream] exit reason=settle elapsed={}s text_len={} media={}",
@@ -6175,8 +7047,8 @@ async fn stream_muse_reply_core_ext(
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
+              text: state.reply_text.clone(),
+              media: state.media.take(),
               thread_url: None,
             }),
             state.captured_candidates,
@@ -6186,9 +7058,8 @@ async fn stream_muse_reply_core_ext(
       }
     }
 
-    if state.expected_media_kind.is_some()
-      && !muse_state_has_expected_media(&state)
-      && last_studio_hist_poll_at.elapsed() >= Duration::from_secs(12)
+    if muse_awaiting_expected_media(&state)
+      && last_studio_hist_poll_at.elapsed() >= Duration::from_secs(10)
     {
       last_studio_hist_poll_at = Instant::now();
       if poll_studio_history_into_stream_state(
@@ -6301,13 +7172,21 @@ async fn stream_muse_reply_core_ext(
           false
         } else {
           let async_promised = muse_text_promises_async_media(&state.reply_text);
+          let effective_kind = muse_effective_expected_media_kind(&state);
           if !async_promised && muse_text_looks_like_refusal_or_error(&state.reply_text) {
             quiet_elapsed >= Duration::from_secs(25)
           } else if !async_promised {
-            let wait_secs = if state.expected_media_kind.as_deref() == Some("video") {
+            let wait_secs = if effective_kind == Some("video") {
               300
             } else {
               120
+            };
+            quiet_elapsed >= Duration::from_secs(wait_secs)
+          } else if state.expected_media_kind.is_none() {
+            let wait_secs = if effective_kind == Some("video") {
+              420
+            } else {
+              150
             };
             quiet_elapsed >= Duration::from_secs(wait_secs)
           } else {
@@ -6324,7 +7203,7 @@ async fn stream_muse_reply_core_ext(
         if state.saw_unmatched_approval_signal
           && !muse_state_has_output(&state)
           && no_active_wait
-          && quiet_elapsed >= Duration::from_secs(12)
+          && quiet_elapsed >= Duration::from_secs(20)
         {
           if let Some(approval) = fetch_matching_pending_approval_with_retry(
             conn,
@@ -6352,6 +7231,20 @@ async fn stream_muse_reply_core_ext(
             }
             continue;
           }
+          if !state.sent_node_id.trim().is_empty()
+            || state.baseline_history_seq.is_some()
+            || !state.seen_message_ids.is_empty()
+          {
+            let _ =
+              try_recover_muse_reply_from_history(conn, proxy_url, cookie_header, &mut state).await;
+            if muse_state_has_output(&state) {
+              state.saw_unmatched_approval_signal = false;
+              if let Some(ref tx) = progress_tx {
+                let _ = tx.send(state.reply_text.clone());
+              }
+              continue;
+            }
+          }
           break;
         }
         if state.post_deny_resume
@@ -6364,8 +7257,8 @@ async fn stream_muse_reply_core_ext(
             finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
             return (
               ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text,
-                media: state.media,
+                text: state.reply_text.clone(),
+                media: state.media.take(),
                 thread_url: None,
               }),
               state.captured_candidates,
@@ -6426,8 +7319,8 @@ async fn stream_muse_reply_core_ext(
           );
           return (
             ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text,
-              media: state.media,
+              text: state.reply_text.clone(),
+              media: state.media.take(),
               thread_url: None,
             }),
             state.captured_candidates,
@@ -6472,7 +7365,7 @@ async fn stream_muse_reply_core_ext(
               return (
                 ProtocolOutcome::Ok(ProtocolReply {
                   text: state.reply_text,
-                  media: state.media,
+                  media: state.media.take(),
                   thread_url: None,
                 }),
                 state.captured_candidates,
@@ -6789,9 +7682,8 @@ async fn stream_muse_reply_core_ext(
     }
   }
 
-  if state.expected_media_kind.is_some()
-    && !muse_state_has_expected_media(&state)
-    && !state.sent_node_id.trim().is_empty()
+  if muse_awaiting_expected_media(&state)
+    && (!state.sent_node_id.trim().is_empty() || state.baseline_history_seq.is_some())
   {
     let _ = poll_studio_history_into_stream_state(
       conn,
@@ -6872,8 +7764,8 @@ async fn stream_muse_reply_core_ext(
     );
     (
       ProtocolOutcome::Ok(ProtocolReply {
-        text: state.reply_text,
-        media: state.media,
+        text: state.reply_text.clone(),
+        media: state.media.take(),
         thread_url: None,
       }),
       state.captured_candidates,
@@ -7718,6 +8610,7 @@ async fn send_on_connected_muse(
     cookie_header,
     last_node_id,
     clean_sid.map(ToString::to_string),
+    Some(prompt),
     progress_tx,
     HashSet::new(),
     Some(last_stream_sid),
@@ -7857,6 +8750,7 @@ pub async fn resolve_approval_and_resume_in_session_with_auto_approve(
     None,
     baseline_seq,
     is_muse_negative_decision(decision),
+    None,
   ))
   .await
   .0;
@@ -7923,16 +8817,18 @@ pub async fn sync_session_reply_or_approval(
     }
   };
   let turn_entries = muse_studio_latest_history_turn(&hist_val);
-  let text = extract_muse_reply_text_from_entries(&turn_entries);
+  let text = extract_muse_reply_text_from_entries_with_options(&turn_entries, false);
   let cands = extract_muse_media_from_entries(&turn_entries);
   if text.trim().is_empty() && cands.is_empty() {
     return ProtocolOutcome::FallbackWebView("Muse 服务端暂未生成可同步的回复内容".to_string());
   }
   let mut state = MuseStreamState {
     reply_text: text,
-    media: Vec::new(),
+    media: MuseTempMediaVec::new(),
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
+    widgets: HashMap::new(),
+    prompt_hint: String::new(),
     studio_no_thumb: false,
     expected_media_kind: None,
     sent_node_id: String::new(),
@@ -7962,15 +8858,243 @@ pub async fn sync_session_reply_or_approval(
     saw_unmatched_approval_signal: false,
     post_deny_resume: false,
   };
+  collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
+  for entry in &turn_entries {
+    collect_muse_widgets_from_value(entry, &mut state.widgets);
+  }
+  refresh_muse_reply_widgets(&mut state, &None);
   if !cands.is_empty() {
     resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, cands, &mut state).await;
   }
   finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
   ProtocolOutcome::Ok(ProtocolReply {
-    text: state.reply_text,
-    media: state.media,
+    text: state.reply_text.clone(),
+    media: state.media.take(),
     thread_url: clean_sid.map(format_muse_session_thread_url),
   })
+}
+
+pub(crate) enum MuseFollowupEvent {
+  Completed {
+    text: String,
+    media: Vec<GroupMediaAttachment>,
+  },
+  NeedsApproval {
+    approval: DirectApprovalRequest,
+  },
+}
+
+fn muse_history_latest_seqs(hist_val: &Value) -> (i64, i64) {
+  let entries = muse_history_entries_sorted(hist_val);
+  let mut max_seq = 0i64;
+  let mut max_user_seq = 0i64;
+  for ev in entries {
+    let seq = ev.get("seq").and_then(|s| s.as_i64()).unwrap_or(0);
+    if seq > max_seq {
+      max_seq = seq;
+    }
+    if history_entry_role(ev) == "user" && seq > max_user_seq {
+      max_user_seq = seq;
+    }
+  }
+  (max_seq, max_user_seq)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_muse_session_followup_watcher(
+  proxy_url: Option<url::Url>,
+  cookie_header: String,
+  session_id: String,
+  initial_reply_text: String,
+  initial_media_count: usize,
+  ignored_approval_ids: HashSet<String>,
+  max_watch_secs: u64,
+  mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+  tx: tokio::sync::mpsc::UnboundedSender<MuseFollowupEvent>,
+) {
+  let clean_sid = session_id.trim();
+  if cookie_header.trim().is_empty() || clean_sid.is_empty() {
+    return;
+  }
+  let Ok(client) = build_protocol_http_client(proxy_url.as_ref(), 25) else {
+    return;
+  };
+  let mut conn: Option<MuseNoiseConn> = None;
+  let hist_path = muse_history_path_with_limit(Some(clean_sid), 40);
+  let mut baseline_max_seq = 0i64;
+  let mut baseline_user_seq = 0i64;
+  let mut baseline_initialized = false;
+  let mut last_emitted_text = initial_reply_text.trim().to_string();
+  let mut last_emitted_media_count = initial_media_count;
+  let mut seen_approval_ids: HashSet<String> = ignored_approval_ids;
+  let mut attempted_media_keys: HashSet<String> = HashSet::new();
+
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(max_watch_secs.clamp(60, 900));
+  let mut first_tick = true;
+
+  while tokio::time::Instant::now() < deadline {
+    if *cancel_rx.borrow() {
+      break;
+    }
+    if !first_tick {
+      tokio::select! {
+        _ = tokio::time::sleep(Duration::from_secs(8)) => {}
+        _ = cancel_rx.changed() => {
+          if *cancel_rx.borrow() {
+            break;
+          }
+        }
+      }
+    }
+    first_tick = false;
+    if *cancel_rx.borrow() {
+      break;
+    }
+
+    if conn.is_none() {
+      match connect_muse_noise(&client, proxy_url.as_ref(), &cookie_header).await {
+        ProtocolOutcome::Ok(c) => conn = Some(c),
+        ProtocolOutcome::NeedsAuth(_) => break,
+        ProtocolOutcome::FallbackWebView(_) | ProtocolOutcome::NeedsApproval { .. } => {
+          continue;
+        }
+      }
+    }
+    let Some(c) = conn.as_mut() else {
+      continue;
+    };
+
+    let hist_val = match c
+      .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
+      .await
+    {
+      Ok((st, val)) if (200..300).contains(&st) => val,
+      Ok((st, _)) if st == 401 || st == 403 => break,
+      Ok(_) | Err(_) => {
+        conn = None;
+        continue;
+      }
+    };
+
+    let (cur_max_seq, cur_user_seq) = muse_history_latest_seqs(&hist_val);
+    let was_initialized = baseline_initialized;
+    if !baseline_initialized {
+      baseline_max_seq = cur_max_seq;
+      baseline_user_seq = cur_user_seq;
+      baseline_initialized = true;
+    } else if cur_user_seq > baseline_user_seq {
+      break;
+    }
+
+    {
+      let empty = HashSet::new();
+      if let Some(mut approval) =
+        fetch_matching_pending_approval(c, &seen_approval_ids, &empty, Some(clean_sid)).await
+      {
+        if approval
+          .conversation_id
+          .as_deref()
+          .map(str::trim)
+          .is_none_or(|s| s.is_empty())
+        {
+          approval.conversation_id = Some(clean_sid.to_string());
+        }
+        seen_approval_ids.insert(approval.approval_id.clone());
+        let _ = tx.send(MuseFollowupEvent::NeedsApproval { approval });
+        break;
+      }
+    }
+
+    let turn_entries = muse_studio_latest_history_turn(&hist_val);
+    let raw_text = extract_muse_reply_text_from_entries_with_options(&turn_entries, false);
+    let cands = extract_muse_media_from_entries(&turn_entries);
+    let has_new_seq = was_initialized && cur_max_seq > baseline_max_seq;
+    let has_untried_media = cands
+      .iter()
+      .any(|cand| !attempted_media_keys.contains(&cand.dedup_key));
+    let text_grew = !raw_text.trim().is_empty()
+      && raw_text.trim() != last_emitted_text.as_str()
+      && raw_text.trim().len() > last_emitted_text.len() + 4;
+    if !has_new_seq && !has_untried_media && !text_grew {
+      continue;
+    }
+    for cand in &cands {
+      attempted_media_keys.insert(cand.dedup_key.clone());
+    }
+
+    let mut state = MuseStreamState {
+      reply_text: raw_text,
+      media: MuseTempMediaVec::new(),
+      seen_media_keys: HashSet::new(),
+      captured_candidates: Vec::new(),
+      widgets: HashMap::new(),
+      prompt_hint: String::new(),
+      studio_no_thumb: false,
+      expected_media_kind: None,
+      sent_node_id: String::new(),
+      session_id: Some(clean_sid.to_string()),
+      origin_id: None,
+      execution_id: None,
+      ignored_execution_ids: HashSet::new(),
+      seen_message_ids: HashSet::new(),
+      root_agent_id: None,
+      active_subagent_count: 0,
+      appended_msg_ids: HashSet::new(),
+      last_emit_at: Instant::now(),
+      last_emit_len: 0,
+      last_text_at: Instant::now(),
+      cur_msg_has_text: false,
+      need_paragraph_sep: false,
+      saw_message_done: true,
+      last_activity_code: String::new(),
+      chat_stream_ended: true,
+      last_meaningful_event_at: Instant::now(),
+      settle_deadline: None,
+      root_completed_bubbles: 1,
+      last_status_sig: None,
+      had_progress_event: false,
+      baseline_other_approval_ids: HashSet::new(),
+      baseline_history_seq: None,
+      saw_unmatched_approval_signal: false,
+      post_deny_resume: false,
+    };
+    collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
+    for entry in &turn_entries {
+      collect_muse_widgets_from_value(entry, &mut state.widgets);
+    }
+    refresh_muse_reply_widgets(&mut state, &None);
+    if !cands.is_empty() {
+      resolve_muse_media_candidates(c, proxy_url.as_ref(), &cookie_header, cands, &mut state).await;
+    }
+    finalize_muse_reply_media(c, proxy_url.as_ref(), &cookie_header, &mut state).await;
+
+    let final_text = state.reply_text.trim().to_string();
+    let media_improved = state.media.len() > last_emitted_media_count;
+    let text_improved = !final_text.is_empty() && final_text != last_emitted_text;
+    baseline_max_seq = cur_max_seq;
+
+    if media_improved || text_improved {
+      last_emitted_text = final_text.clone();
+      last_emitted_media_count = state.media.len();
+      let got_new_media = state.media.len() > initial_media_count;
+      let has_video = state.media.iter().any(|m| m.kind.eq_ignore_ascii_case("video"));
+      let still_expecting_video = muse_text_mentions_media_kind(&final_text) == Some("video")
+        && muse_text_promises_async_media(&final_text)
+        && !has_video;
+      if let Err(send_err) = tx.send(MuseFollowupEvent::Completed {
+        text: final_text,
+        media: state.media.take(),
+      }) {
+        if let MuseFollowupEvent::Completed { media, .. } = send_err.0 {
+          cleanup_muse_temp_media(&media);
+        }
+        break;
+      }
+      if got_new_media && !still_expecting_video {
+        break;
+      }
+    }
+  }
 }
 
 #[allow(dead_code)]
@@ -8001,25 +9125,31 @@ pub async fn poll_and_decide_pending_approvals<F>(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   pick_decision: F,
-) -> Result<usize, String>
+) -> Result<(usize, bool), String>
 where
   F: Fn(&DirectApprovalRequest) -> Option<String>,
 {
   if cookie_header.trim().is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
   let client = build_protocol_http_client(proxy_url, 15)?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
-    ProtocolOutcome::NeedsApproval { .. } => return Ok(0),
+    ProtocolOutcome::NeedsApproval { .. } => return Ok((0, false)),
   };
   let pending = conn.fetch_all_pending_approvals().await;
   if pending.is_empty() {
-    return Ok(0);
+    return Ok((0, false));
   }
+  let deadline = std::time::Instant::now() + Duration::from_secs(28);
   let mut resolved_count = 0usize;
+  let mut has_more = false;
   for req in pending {
+    if std::time::Instant::now() >= deadline {
+      has_more = true;
+      break;
+    }
     if crate::extensions::is_studio_manual_approval(
       &req.approval_id,
       req.conversation_id.as_deref(),
@@ -8029,22 +9159,36 @@ where
     let Some(raw_decision) = pick_decision(&req) else {
       continue;
     };
-    if matches!(
-      decide_muse_approval_reliable(
-        &mut conn,
-        &req.approval_id,
-        &raw_decision,
-        req.message_revision,
-        req.allow_always_scope.as_deref(),
-        Duration::from_secs(10),
-      )
-      .await,
-      MuseDecideOutcome::Resolved(_)
-    ) {
-      resolved_count += 1;
+    match decide_muse_approval_reliable(
+      &mut conn,
+      &req.approval_id,
+      &raw_decision,
+      req.message_revision,
+      req.allow_always_scope.as_deref(),
+      Duration::from_secs(6),
+    )
+    .await
+    {
+      MuseDecideOutcome::Resolved(_) => {
+        resolved_count += 1;
+      }
+      MuseDecideOutcome::AlreadyResolved(_) | MuseDecideOutcome::HttpError(_, _) => {}
+      MuseDecideOutcome::NeedsAuth => {
+        if resolved_count == 0 {
+          return Err("muse_approval_needs_auth".to_string());
+        }
+        break;
+      }
+      MuseDecideOutcome::TransportError(err) => {
+        if resolved_count == 0 {
+          return Err(err);
+        }
+        has_more = true;
+        break;
+      }
     }
   }
-  Ok(resolved_count)
+  Ok((resolved_count, has_more))
 }
 
 #[allow(dead_code)]
@@ -8981,6 +10125,616 @@ pub(crate) async fn download_studio_muse_media(
   Err("无法从 Muse 远端拉取原件".to_string())
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MuseSpaceEntry {
+  pub slug: String,
+  pub name: String,
+  pub runtime: String,
+  pub entry: Option<String>,
+  pub path: String,
+  pub url: Option<String>,
+}
+
+const MUSE_SPACE_PREVIEW_CACHE_CAP: usize = 32;
+static MUSE_SPACE_PREVIEW_CACHE: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+
+fn muse_space_preview_cache() -> &'static Mutex<VecDeque<(String, String)>> {
+  MUSE_SPACE_PREVIEW_CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[allow(dead_code)]
+pub(crate) fn register_muse_space_preview_html(html: String) -> String {
+  let token = Uuid::new_v4().simple().to_string();
+  if let Ok(mut cache) = muse_space_preview_cache().lock() {
+    while cache.len() >= MUSE_SPACE_PREVIEW_CACHE_CAP {
+      cache.pop_front();
+    }
+    cache.push_back((token.clone(), html));
+  }
+  #[cfg(windows)]
+  {
+    format!("http://musespace.localhost/preview/{token}")
+  }
+  #[cfg(not(windows))]
+  {
+    format!("musespace://localhost/preview/{token}")
+  }
+}
+
+#[allow(dead_code)]
+pub(crate) fn lookup_muse_space_preview_html(token: &str) -> Option<String> {
+  let clean = token.trim();
+  if clean.is_empty() {
+    return None;
+  }
+  let cache = muse_space_preview_cache().lock().ok()?;
+  cache
+    .iter()
+    .rev()
+    .find(|(k, _)| k == clean)
+    .map(|(_, html)| html.clone())
+}
+
+fn default_muse_space_url(slug: &str) -> Option<String> {
+  let clean = slug.trim().trim_matches('/');
+  if clean.is_empty() {
+    None
+  } else {
+    Some(format!("https://muse.ai/spaces/{clean}"))
+  }
+}
+
+fn extract_html_attr_value(tag: &str, attr_name: &str) -> Option<String> {
+  let lower_tag = tag.to_ascii_lowercase();
+  let bytes = lower_tag.as_bytes();
+  let attr_bytes = attr_name.as_bytes();
+  let mut i = 0;
+  while i + attr_bytes.len() < bytes.len() {
+    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+    if prev_ok && &bytes[i..i + attr_bytes.len()] == attr_bytes {
+      let mut j = i + attr_bytes.len();
+      while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+        j += 1;
+      }
+      if j < bytes.len() && bytes[j] == b'=' {
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+          j += 1;
+        }
+        if j >= bytes.len() {
+          return None;
+        }
+        let quote = bytes[j];
+        if quote == b'"' || quote == b'\'' {
+          let start = j + 1;
+          if let Some(rel_end) = tag[start..].find(quote as char) {
+            return Some(tag[start..start + rel_end].trim().to_string());
+          }
+          return None;
+        } else {
+          let start = j;
+          let mut end = start;
+          while end < tag.len()
+            && !tag.as_bytes()[end].is_ascii_whitespace()
+            && tag.as_bytes()[end] != b'>'
+          {
+            end += 1;
+          }
+          return Some(tag[start..end].trim().to_string());
+        }
+      }
+    }
+    i += 1;
+  }
+  None
+}
+
+fn resolve_muse_space_asset_path(base_dir: &str, raw_ref: &str) -> Option<String> {
+  let trimmed = raw_ref.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let lower = trimmed.to_ascii_lowercase();
+  if lower.starts_with("http://")
+    || lower.starts_with("https://")
+    || lower.starts_with("//")
+    || lower.starts_with("data:")
+    || lower.starts_with("blob:")
+    || lower.starts_with('#')
+    || lower.starts_with("javascript:")
+  {
+    return None;
+  }
+  let no_query = trimmed.split(['?', '#']).next().unwrap_or("").trim();
+  if no_query.is_empty() || no_query.contains("..") || no_query.contains('\\') {
+    return None;
+  }
+  let joined = if let Some(stripped) = no_query.strip_prefix('/') {
+    stripped.to_string()
+  } else {
+    let rel = no_query.trim_start_matches("./");
+    if base_dir.is_empty() {
+      rel.to_string()
+    } else {
+      format!("{}/{}", base_dir.trim_end_matches('/'), rel)
+    }
+  };
+  let mut parts = Vec::new();
+  for seg in joined.split('/') {
+    if seg.is_empty() || seg == "." {
+      continue;
+    }
+    if seg == ".." {
+      return None;
+    }
+    parts.push(seg);
+  }
+  if parts.is_empty() {
+    None
+  } else {
+    Some(parts.join("/"))
+  }
+}
+
+fn is_plausible_muse_html(raw: &str) -> bool {
+  let trimmed = raw.trim_start();
+  !trimmed.is_empty() && !trimmed.starts_with('{') && trimmed.contains('<')
+}
+
+async fn inline_muse_space_local_assets(
+  conn: &mut MuseNoiseConn,
+  entry_path: &str,
+  html: String,
+) -> String {
+  const MAX_INLINE_FILES: usize = 12;
+  const MAX_INLINE_BYTES: usize = 1024 * 1024;
+  let base_dir = entry_path
+    .rsplit_once('/')
+    .map(|(dir, _)| dir)
+    .unwrap_or("");
+  let mut inlined = 0usize;
+
+  // Inline local <link ... rel="stylesheet" ... href="...">
+  let mut out = String::with_capacity(html.len());
+  let mut cursor = 0usize;
+  let lower_html = html.to_ascii_lowercase();
+  while inlined < MAX_INLINE_FILES {
+    let Some(rel_pos) = lower_html[cursor..].find("<link") else {
+      break;
+    };
+    let start = cursor + rel_pos;
+    let after_name = start + 5;
+    let next_ok = html
+      .as_bytes()
+      .get(after_name)
+      .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+      .unwrap_or(false);
+    if !next_ok {
+      out.push_str(&html[cursor..after_name]);
+      cursor = after_name;
+      continue;
+    }
+    let Some(end_rel) = html[start..].find('>') else {
+      break;
+    };
+    let end = start + end_rel + 1;
+    let tag = &html[start..end];
+    let rel_attr = extract_html_attr_value(tag, "rel")
+      .map(|s| s.to_ascii_lowercase())
+      .unwrap_or_default();
+    let href_attr = extract_html_attr_value(tag, "href");
+    if rel_attr.split_whitespace().any(|w| w == "stylesheet") {
+      if let Some(asset_path) = href_attr
+        .as_deref()
+        .and_then(|h| resolve_muse_space_asset_path(base_dir, h))
+      {
+        if let Some(bytes) = conn
+          .fetch_daemon_raw_only(&asset_path, MAX_INLINE_BYTES)
+          .await
+        {
+          if let Ok(css) = String::from_utf8(bytes) {
+            out.push_str(&html[cursor..start]);
+            out.push_str("<style>");
+            out.push_str(&css.replace("</style", "<\\/style").replace("</STYLE", "<\\/STYLE"));
+            out.push_str("</style>");
+            cursor = end;
+            inlined += 1;
+            continue;
+          }
+        }
+      }
+    }
+    out.push_str(&html[cursor..end]);
+    cursor = end;
+  }
+  out.push_str(&html[cursor..]);
+
+  // Inline local <script ... src="..."></script>
+  let step1 = out;
+  let lower_s1 = step1.to_ascii_lowercase();
+  let mut final_out = String::with_capacity(step1.len());
+  let mut cur = 0usize;
+  while inlined < MAX_INLINE_FILES {
+    let Some(rel_pos) = lower_s1[cur..].find("<script") else {
+      break;
+    };
+    let start = cur + rel_pos;
+    let after_name = start + 7;
+    let next_ok = step1
+      .as_bytes()
+      .get(after_name)
+      .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+      .unwrap_or(false);
+    if !next_ok {
+      final_out.push_str(&step1[cur..after_name]);
+      cur = after_name;
+      continue;
+    }
+    let Some(open_end_rel) = step1[start..].find('>') else {
+      break;
+    };
+    let open_end = start + open_end_rel + 1;
+    let open_tag = &step1[start..open_end];
+    let Some(close_rel) = lower_s1[open_end..].find("</script>") else {
+      final_out.push_str(&step1[cur..open_end]);
+      cur = open_end;
+      continue;
+    };
+    let full_end = open_end + close_rel + "</script>".len();
+    if let Some(asset_path) = extract_html_attr_value(open_tag, "src")
+      .as_deref()
+      .and_then(|s| resolve_muse_space_asset_path(base_dir, s))
+    {
+      if let Some(bytes) = conn
+        .fetch_daemon_raw_only(&asset_path, MAX_INLINE_BYTES)
+        .await
+      {
+        if let Ok(js) = String::from_utf8(bytes) {
+          let safe_js = js
+            .replace("</script", "<\\/script")
+            .replace("</SCRIPT", "<\\/SCRIPT");
+          final_out.push_str(&step1[cur..start]);
+          if let Some(t) = extract_html_attr_value(open_tag, "type") {
+            let escaped = t.replace('"', "&quot;");
+            final_out.push_str(&format!("<script type=\"{escaped}\">"));
+          } else {
+            final_out.push_str("<script>");
+          }
+          final_out.push_str(&safe_js);
+          final_out.push_str("</script>");
+          cur = full_end;
+          inlined += 1;
+          continue;
+        }
+      }
+    }
+    final_out.push_str(&step1[cur..full_end]);
+    cur = full_end;
+  }
+  final_out.push_str(&step1[cur..]);
+  final_out
+}
+
+#[allow(dead_code)]
+pub(crate) async fn list_muse_spaces(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+) -> Result<Vec<MuseSpaceEntry>, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+
+  let mut found: Vec<MuseSpaceEntry> = Vec::new();
+  let mut seen_slugs: HashSet<String> = HashSet::new();
+
+  // Probe HTTP /spaces endpoint first if daemon exposes it
+  if let Ok((st, val)) = conn
+    .unary_json(SERVICE_DAEMON, "GET", "/spaces", &[], Duration::from_secs(8))
+    .await
+  {
+    if (200..300).contains(&st) {
+      let root_val = val.get("result").unwrap_or(&val);
+      let arr_opt = root_val
+        .as_array()
+        .or_else(|| root_val.get("spaces").and_then(|v| v.as_array()))
+        .or_else(|| root_val.get("items").and_then(|v| v.as_array()))
+        .or_else(|| root_val.get("data").and_then(|v| v.as_array()));
+      if let Some(arr) = arr_opt {
+        for item in arr {
+          let slug = item
+            .get("slug")
+            .or_else(|| item.get("id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+          if slug.is_empty() || !seen_slugs.insert(slug.to_string()) {
+            continue;
+          }
+          let name = item
+            .get("name")
+            .or_else(|| item.get("title"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(slug)
+            .to_string();
+          let runtime = item
+            .get("runtime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("static")
+            .to_string();
+          let entry = item
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+          let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+              if runtime.contains("ts") {
+                format!("workspace/ts-spaces/{slug}")
+              } else {
+                format!("workspace/spaces/{slug}")
+              }
+            });
+          let url = item
+            .get("url")
+            .or_else(|| item.get("space_url"))
+            .or_else(|| item.get("spaceUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| default_muse_space_url(slug));
+          found.push(MuseSpaceEntry {
+            slug: slug.to_string(),
+            name,
+            runtime,
+            entry,
+            path,
+            url,
+          });
+        }
+      }
+    }
+  }
+
+  // Fallback: probe daemon filesystem roots used by Muse Spaces
+  for (root, default_runtime) in [
+    ("workspace/ts-spaces", "ts"),
+    ("workspace/spaces", "static"),
+  ] {
+    let body = serde_json::json!({ "path": root }).to_string();
+    let list_res = conn
+      .unary_json(
+        SERVICE_DAEMON,
+        "POST",
+        "/fs/list",
+        body.as_bytes(),
+        Duration::from_secs(10),
+      )
+      .await;
+    let Ok((st, val)) = list_res else {
+      continue;
+    };
+    if !(200..300).contains(&st) {
+      continue;
+    }
+    let root_val = val.get("result").unwrap_or(&val);
+    let entries = root_val
+      .as_array()
+      .or_else(|| root_val.get("entries").and_then(|v| v.as_array()))
+      .or_else(|| root_val.get("items").and_then(|v| v.as_array()))
+      .or_else(|| root_val.get("files").and_then(|v| v.as_array()));
+    let Some(entries) = entries else {
+      continue;
+    };
+    for ent in entries {
+      let raw_name = ent
+        .get("name")
+        .or_else(|| ent.get("path"))
+        .and_then(|v| v.as_str())
+        .or_else(|| ent.as_str())
+        .unwrap_or("")
+        .trim();
+      if raw_name.is_empty() || raw_name.starts_with('.') {
+        continue;
+      }
+      let is_dir = ent
+        .get("is_dir")
+        .or_else(|| ent.get("isDir"))
+        .and_then(|v| v.as_bool())
+        .or_else(|| {
+          ent
+            .get("type")
+            .and_then(|v| v.as_str())
+            .map(|t| t.eq_ignore_ascii_case("dir") || t.eq_ignore_ascii_case("directory"))
+        })
+        .unwrap_or(true);
+      if !is_dir {
+        continue;
+      }
+      let slug = raw_name
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw_name)
+        .trim();
+      if slug.is_empty() || !seen_slugs.insert(slug.to_string()) {
+        continue;
+      }
+      let space_path = format!("{root}/{slug}");
+      let mut name = slug.to_string();
+      let mut runtime = default_runtime.to_string();
+      let mut entry = Some("index.html".to_string());
+      let mut url = default_muse_space_url(slug);
+      if let Some(meta_bytes) = conn
+        .fetch_daemon_raw_only(&format!("{space_path}/space.json"), 64 * 1024)
+        .await
+      {
+        if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
+          if let Some(n) = meta.get("name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            name = n.to_string();
+          }
+          if let Some(r) = meta.get("runtime").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            runtime = r.to_string();
+          }
+          if let Some(e) = meta
+            .get("entry")
+            .or_else(|| meta.get("main"))
+            .or_else(|| meta.get("html"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            entry = Some(e.to_string());
+          }
+          if let Some(u) = meta
+            .get("url")
+            .or_else(|| meta.get("space_url"))
+            .or_else(|| meta.get("spaceUrl"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+          {
+            url = Some(u.to_string());
+          }
+        }
+      }
+      found.push(MuseSpaceEntry {
+        slug: slug.to_string(),
+        name,
+        runtime,
+        entry,
+        path: space_path,
+        url,
+      });
+    }
+  }
+
+  Ok(found)
+}
+
+#[allow(dead_code)]
+pub(crate) async fn read_muse_space_html(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  space_slug_or_path: &str,
+) -> Result<String, String> {
+  if cookie_header.trim().is_empty() {
+    return Err("缺少 Muse 登录 Cookie".to_string());
+  }
+  let clean = space_slug_or_path.trim().trim_matches('/');
+  if clean.is_empty() || clean.contains("..") {
+    return Err("无效的空间路径或 slug".to_string());
+  }
+  let client = build_protocol_http_client(proxy_url, 20)?;
+  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    ProtocolOutcome::NeedsAuth(m) | ProtocolOutcome::FallbackWebView(m) => return Err(m),
+    ProtocolOutcome::NeedsApproval { .. } => {
+      return Err("建立 Muse 连接前存在待审批请求".to_string());
+    }
+  };
+  let mut roots = Vec::new();
+  if clean.contains('/') {
+    roots.push(clean.to_string());
+  } else {
+    roots.push(format!("workspace/ts-spaces/{clean}"));
+    roots.push(format!("workspace/spaces/{clean}"));
+    roots.push(format!("workspace/{clean}"));
+  }
+  for root in roots {
+    let mut entry = "index.html".to_string();
+    if let Some(meta_bytes) = conn
+      .fetch_daemon_raw_only(&format!("{root}/space.json"), 64 * 1024)
+      .await
+    {
+      if let Ok(meta) = serde_json::from_slice::<Value>(&meta_bytes) {
+        if let Some(e) = meta
+          .get("entry")
+          .or_else(|| meta.get("main"))
+          .or_else(|| meta.get("html"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+        {
+          if !e.contains("..") {
+            entry = e.trim_start_matches('/').to_string();
+          }
+        }
+      }
+    }
+    let mut candidates = vec![
+      format!("{root}/{entry}"),
+      format!("{root}/index.html"),
+      format!("{root}/dist/index.html"),
+      format!("{root}/client/dist/index.html"),
+      format!("{root}/.space-build/index.html"),
+      format!("{root}/public/index.html"),
+    ];
+    let mut seen_cand = HashSet::new();
+    candidates.retain(|c| seen_cand.insert(c.clone()));
+    for cand in candidates {
+      if let Some(bytes) = conn
+        .fetch_daemon_raw_only(&cand, 4 * 1024 * 1024)
+        .await
+      {
+        if let Ok(html) = String::from_utf8(bytes) {
+          if is_plausible_muse_html(&html) {
+            return Ok(inline_muse_space_local_assets(&mut conn, &cand, html).await);
+          }
+        }
+      }
+    }
+  }
+  let encoded_clean = clean
+    .split('/')
+    .filter(|seg| !seg.is_empty())
+    .map(percent_encode_path_segment)
+    .collect::<Vec<_>>()
+    .join("/");
+  for endpoint in [
+    format!("/spaces/{encoded_clean}"),
+    format!("/spaces/{encoded_clean}/index.html"),
+  ] {
+    if let Ok((st, bytes)) = conn
+      .unary_raw_with_idle_timeout(
+        SERVICE_DAEMON,
+        "GET",
+        &endpoint,
+        &[],
+        Duration::from_secs(12),
+        Duration::from_secs(20),
+      )
+      .await
+    {
+      if (200..300).contains(&st) {
+        if let Some((payload, _)) = extract_muse_daemon_payload_bytes(bytes, 4 * 1024 * 1024) {
+          if let Ok(html) = String::from_utf8(payload) {
+            if is_plausible_muse_html(&html) {
+              return Ok(html);
+            }
+          }
+        }
+      }
+    }
+  }
+  Err("未找到该空间的静态 HTML 入口（交互型 TS 空间请点击「在账号中打开」）".to_string())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -9272,9 +11026,11 @@ mod tests {
 
     let mut state = MuseStreamState {
       reply_text: String::new(),
-      media: Vec::new(),
+      media: MuseTempMediaVec::new(),
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
+      widgets: HashMap::new(),
+      prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
       sent_node_id: "n1".to_string(),
@@ -9368,9 +11124,11 @@ mod tests {
   fn stale_subagent_state_resets_on_new_root_bubble_and_terminal_tool_keeps_settle() {
     let mut state = MuseStreamState {
       reply_text: "正在做，好了发给你。".to_string(),
-      media: Vec::new(),
+      media: MuseTempMediaVec::new(),
       seen_media_keys: HashSet::new(),
       captured_candidates: Vec::new(),
+      widgets: HashMap::new(),
+      prompt_hint: String::new(),
       studio_no_thumb: false,
       expected_media_kind: None,
       sent_node_id: "n2".to_string(),
@@ -9660,5 +11418,60 @@ mod tests {
     assert_eq!(latest_text, "最新版本已送达。");
     assert_eq!(latest_cands.len(), 1);
     assert_eq!(latest_cands[0].kind, "video");
+  }
+
+  #[test]
+  fn extract_daemon_payload_unwraps_plain_html_result() {
+    let json_body = serde_json::json!({
+      "ok": true,
+      "result": {
+        "content": "<html><body><h1>Clock</h1></body></html>",
+        "mime_type": "text/html"
+      }
+    })
+    .to_string();
+    let (bytes, mime) = extract_muse_daemon_payload_bytes(json_body.into_bytes(), 1024)
+      .expect("should unwrap result.content");
+    assert_eq!(
+      String::from_utf8(bytes).unwrap(),
+      "<html><body><h1>Clock</h1></body></html>"
+    );
+    assert_eq!(mime.as_deref(), Some("text/html"));
+    assert!(is_plausible_muse_html("<!doctype html><html></html>"));
+    assert!(!is_plausible_muse_html("{\"ok\":false,\"error\":\"<bad>\"}"));
+  }
+
+  #[test]
+  fn resolve_muse_space_local_asset_paths() {
+    assert_eq!(
+      resolve_muse_space_asset_path("workspace/spaces/demo", "./styles/app.css?v=1").as_deref(),
+      Some("workspace/spaces/demo/styles/app.css")
+    );
+    assert_eq!(
+      resolve_muse_space_asset_path("workspace/spaces/demo", "main.js").as_deref(),
+      Some("workspace/spaces/demo/main.js")
+    );
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "https://cdn.example.com/a.css").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "../secret.js").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "//cdn.example.com/a.js").is_none());
+    assert!(resolve_muse_space_asset_path("workspace/spaces/demo", "data:text/css,body{}").is_none());
+  }
+
+  #[test]
+  fn muse_space_preview_cache_registers_and_looks_up_html() {
+    let url = register_muse_space_preview_html("<!doctype html><html><body>ok</body></html>".to_string());
+    let token = url
+      .rsplit('/')
+      .next()
+      .expect("preview url should contain token");
+    #[cfg(windows)]
+    assert!(url.starts_with("http://musespace.localhost/preview/"));
+    #[cfg(not(windows))]
+    assert!(url.starts_with("musespace://localhost/preview/"));
+    assert_eq!(
+      lookup_muse_space_preview_html(token).as_deref(),
+      Some("<!doctype html><html><body>ok</body></html>")
+    );
+    assert!(lookup_muse_space_preview_html("missing-token").is_none());
   }
 }

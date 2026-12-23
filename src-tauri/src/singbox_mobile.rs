@@ -330,35 +330,53 @@ pub async fn sync_runtime(
     })
     .collect();
   let relay_spec = resolve_relay_outbound(relay, pools);
-  let chained_specs: Vec<ChainedAccountSpec> = if relay_spec.is_some() {
-    accounts
-      .iter()
-      .filter(|a| a.proxy_pool_id.is_none() && a.proxy_via_relay)
-      .filter_map(|a| {
-        let raw = a.proxy_url.as_deref()?.trim();
-        if raw.is_empty() {
-          return None;
+  let chained_specs: Vec<ChainedAccountSpec> = accounts
+    .iter()
+    .filter(|a| a.proxy_pool_id.is_none() && a.proxy_via_relay)
+    .filter_map(|a| {
+      let raw = a.proxy_url.as_deref()?.trim();
+      if raw.is_empty() {
+        return None;
+      }
+      let resolved = crate::platform::resolve_proxy_url_template_with_session(
+        raw,
+        a.provider_id.as_str(),
+        &a.uuid,
+        Some(&a.alias),
+        a.proxy_session_nonce.as_deref(),
+        false,
+      );
+      if build_manual_proxy_outbound(&resolved, "check", Some("out_relay"), None).is_err() {
+        return None;
+      }
+      let relay_override = match a
+        .proxy_relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        Some(custom_relay) => {
+          let (ob, label) = super::parse_manual_relay_outbound(custom_relay, "out_relay").ok()?;
+          Some(RelayOutboundSpec {
+            outbound: ob,
+            bypass_tun: relay.bypass_tun,
+            label,
+          })
         }
-        let resolved = crate::platform::resolve_proxy_url_template_with_session(
-          raw,
-          a.provider_id.as_str(),
-          &a.uuid,
-          Some(&a.alias),
-          a.proxy_session_nonce.as_deref(),
-          false,
-        );
-        if build_manual_proxy_outbound(&resolved, "check", Some("out_relay"), None).is_err() {
-          return None;
+        None => {
+          if relay_spec.is_none() {
+            return None;
+          }
+          None
         }
-        Some(ChainedAccountSpec {
-          account_uuid: a.uuid.clone(),
-          landing_url: resolved,
-        })
+      };
+      Some(ChainedAccountSpec {
+        account_uuid: a.uuid.clone(),
+        landing_url: resolved,
+        relay_override,
       })
-      .collect()
-  } else {
-    Vec::new()
-  };
+    })
+    .collect();
 
   let mut hasher = Sha256::new();
   hasher.update(if enable_ipv6 { b"v6:1" } else { b"v6:0" });
@@ -369,11 +387,15 @@ pub async fn sync_runtime(
   if let Some(ref rs) = relay_spec {
     hasher.update(b"RELAY|");
     hasher.update(rs.outbound.to_string().as_bytes());
-    for cs in &chained_specs {
-      hasher.update(b"|CHAIN|");
-      hasher.update(cs.account_uuid.as_bytes());
-      hasher.update(b"|");
-      hasher.update(cs.landing_url.as_bytes());
+  }
+  for cs in &chained_specs {
+    hasher.update(b"|CHAIN|");
+    hasher.update(cs.account_uuid.as_bytes());
+    hasher.update(b"|");
+    hasher.update(cs.landing_url.as_bytes());
+    if let Some(ref ov) = cs.relay_override {
+      hasher.update(b"|OV|");
+      hasher.update(ov.outbound.to_string().as_bytes());
     }
   }
   let signature: [u8; 32] = hasher.finalize().into();
@@ -384,7 +406,7 @@ pub async fn sync_runtime(
     if state.closed {
       return Ok(());
     }
-    if entries.is_empty() && relay_spec.is_none() && state.current.is_none() {
+    if entries.is_empty() && relay_spec.is_none() && chained_specs.is_empty() && state.current.is_none() {
       return Ok(());
     }
     if state.current.as_ref().map(|runtime| runtime.signature) == Some(signature)
@@ -401,7 +423,7 @@ pub async fn sync_runtime(
     .map(|(pool_id, node)| (pool_id.clone(), standalone_node(node)))
     .collect();
   tokio::task::spawn_blocking(move || {
-    if entries.is_empty() && relay_spec.is_none() {
+    if entries.is_empty() && relay_spec.is_none() && chained_specs.is_empty() {
       let mut state = RUNTIME
         .lock()
         .map_err(|_| "移动端 sing-box 状态锁异常".to_string())?;
@@ -441,7 +463,7 @@ pub async fn sync_runtime(
           if let Ok(mut guard) = MOBILE_POOL_SKIPPED_NODES.lock() {
             *guard = Some(next_skipped.clone());
           }
-          if active_entries.is_empty() && relay_spec.is_none() {
+          if active_entries.is_empty() && relay_spec.is_none() && chained_specs.is_empty() {
             let first_reason = invalid_idx
               .first()
               .map(|(_, r)| r.as_str())
@@ -553,6 +575,7 @@ pub async fn test_subscription_nodes_temp(
   nodes: &[SubscriptionNode],
   _bypass_tun: bool,
   enable_ipv6: bool,
+  target_url: Option<&str>,
 ) -> Result<Vec<NodeProbe>, String> {
   static PROBE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
   let _guard = PROBE_LOCK.lock().await;
@@ -603,10 +626,19 @@ pub async fn test_subscription_nodes_temp(
     .map_err(|error| format!("订阅节点测速任务失败: {error}"))??;
     results.extend(invalid_probes);
     if !endpoints.is_empty() {
+      let target_owned = target_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
       results.extend(
         stream::iter(endpoints)
-          .map(|(node, port)| async move {
-            let outcome = crate::platform::test_proxy_node_latency(loopback_url(port).as_str())
+          .map(|(node, port)| {
+            let target_ref = target_owned.clone();
+            async move {
+              let outcome = crate::platform::test_proxy_node_for_target(
+                loopback_url(port).as_str(),
+                target_ref.as_deref(),
+              )
               .await
               .and_then(|result| {
                 if result.ok {
@@ -615,7 +647,8 @@ pub async fn test_subscription_nodes_temp(
                   Err(result.message)
                 }
               });
-            (node.id, node.name, outcome)
+              (node.id, node.name, outcome)
+            }
           })
           .buffer_unordered(MOBILE_TEST_CONCURRENCY)
           .collect::<Vec<_>>()
@@ -647,6 +680,7 @@ pub async fn probe_chained_proxy_temp(
     let chain_spec = ChainedAccountSpec {
       account_uuid: "probe".to_string(),
       landing_url: landing_owned,
+      relay_override: None,
     };
     let chained = [(port, &chain_spec)];
     let cfg = build_singbox_config_full(

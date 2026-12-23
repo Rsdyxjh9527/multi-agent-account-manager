@@ -884,6 +884,7 @@ impl SessionManager {
       let _ = crate::desktop_tools::take_group_followup_attachments(&m.id);
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     if is_group_view {
       Self::set_group_window_title(app, next_title.as_deref());
@@ -928,7 +929,7 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
     self
       .local_mcp
-      .sync_with_config(Arc::clone(self), next_cfg)
+      .sync_with_config(app.clone(), Arc::clone(self), next_cfg)
       .await;
     Ok((snap, self.local_mcp.status()))
   }
@@ -1403,6 +1404,7 @@ impl SessionManager {
     let snap = Self::snapshot_from_locked(&locked);
     drop(locked);
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     Ok(snap)
   }
@@ -1451,6 +1453,7 @@ impl SessionManager {
       }
     }
     self.cancel_group_cue_watchers_for_group(&group_id);
+    self.cancel_group_muse_watchers_for_group(&group_id);
     self.cancel_group_dot_watchers_for_group(&group_id);
     locked
       .group_context_synced
@@ -1925,7 +1928,7 @@ impl SessionManager {
             locked.store.group_chats[g_idx]
               .messages
               .iter()
-              .any(|m| m.id == *rid && !m.content.trim().is_empty())
+              .any(|m| m.id == *rid && (!m.content.trim().is_empty() || !m.media.is_empty()))
           })
           .map(ToString::to_string);
         let user_id = Uuid::new_v4().hyphenated().to_string();
@@ -2421,11 +2424,44 @@ impl SessionManager {
       }));
       next += 1;
     }
-    Some(replies.into_iter()
-      .filter(|reply| reply.status == GroupReplyStatus::Done && !reply.content.trim().is_empty())
-      .map(|reply| reply.content.as_str())
-      .collect::<Vec<_>>()
-      .join("\n\n"))
+    let mut media_names: Vec<String> = Vec::new();
+    let mut text_parts: Vec<&str> = Vec::new();
+    for reply in replies {
+      if reply.status != GroupReplyStatus::Done {
+        continue;
+      }
+      if !reply.content.trim().is_empty() {
+        text_parts.push(reply.content.as_str());
+      }
+      for m in &reply.media {
+        if m.local_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+          || m.name.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+          let label = m
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| m.local_path.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .unwrap_or("attachment");
+          let tagged = format!("{label} ({})", m.kind);
+          if !media_names.contains(&tagged) {
+            media_names.push(tagged);
+          }
+        }
+      }
+    }
+    let mut joined = text_parts.join("\n\n");
+    if !media_names.is_empty() {
+      let note = format!("[已附带产出文件: {}]", media_names.join(", "));
+      if joined.is_empty() {
+        joined = note;
+      } else {
+        joined.push_str("\n\n");
+        joined.push_str(&note);
+      }
+    }
+    Some(joined)
   }
 
   pub(super) fn commander_worker_results(
@@ -2977,7 +3013,7 @@ impl SessionManager {
         .and_then(|group| {
           let message = group.messages.iter().find(|m| m.id == msg_id && m.role == "assistant")?;
           let member_key = message.sender.clone()?;
-          if !member_key.provider_id.is_muse() {
+          if !member_key.provider_id.is_muse() && !member_key.provider_id.is_xiaodou() {
             return None;
           }
           let previous_status = message.status;
@@ -3024,23 +3060,44 @@ impl SessionManager {
         .try_lock()
         .map_err(|_| "该成员正在处理其他任务，请稍后再同步".to_string())?;
       let base_key = base_account_key(&member_key);
-      let cookie_header = self
-        .read_protocol_cookie_header_for_key(app, &base_key)
-        .await
-        .unwrap_or_default();
+      let is_xiaodou = member_key.provider_id.is_xiaodou();
+      let cookie_header = if is_xiaodou {
+        self
+          .read_xiaodou_cookie_header_for_key(app, &base_key)
+          .await
+          .unwrap_or_default()
+      } else {
+        self
+          .read_protocol_cookie_header_for_key(app, &base_key)
+          .await
+          .unwrap_or_default()
+      };
       if cookie_header.trim().is_empty() {
-        return Err("未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string());
+        return Err(if is_xiaodou {
+          "未读取到小豆登录 Cookie，请先检查账号登录状态".to_string()
+        } else {
+          "未读取到 Muse 登录 Cookie，请先检查账号登录状态".to_string()
+        });
       }
-      let session_id = bound_url
-        .as_deref()
-        .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-      match crate::protocol_muse::sync_session_reply_or_approval(
-        proxy_url.as_ref(),
-        &cookie_header,
-        session_id.as_deref(),
-      )
-      .await
-      {
+      let outcome = if is_xiaodou {
+        crate::protocol_xiaodou::fetch_latest_reply_for_thread(
+          proxy_url.as_ref(),
+          &cookie_header,
+          bound_url.as_deref(),
+        )
+        .await
+      } else {
+        let session_id = bound_url
+          .as_deref()
+          .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
+        crate::protocol_muse::sync_session_reply_or_approval(
+          proxy_url.as_ref(),
+          &cookie_header,
+          session_id.as_deref(),
+        )
+        .await
+      };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::NeedsApproval {
           thread_url,
           approval,
@@ -3265,7 +3322,7 @@ impl SessionManager {
     let tx_inner = Arc::clone(&tx_cell);
     webview
       .eval_with_callback(js, move |raw| {
-        if let Some(sender) = tx_inner.lock().unwrap().take() {
+        if let Some(sender) = tx_inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
           let _ = sender.send(raw);
         }
       })
@@ -4140,6 +4197,26 @@ impl SessionManager {
     let is_webview_parallel = !member_key.provider_id.is_external()
       && group.workflow_mode == GroupWorkflowMode::Parallel
       && stage_clean.is_none();
+    let cur_user_text = group
+      .messages
+      .iter()
+      .find(|m| m.id == user_msg_id)
+      .map(|m| m.content.as_str())
+      .unwrap_or("");
+    let recent_group_users: Vec<&str> = group
+      .messages
+      .iter()
+      .rev()
+      .filter(|m| m.role == "user" && m.id != user_msg_id)
+      .take(2)
+      .map(|m| m.content.as_str())
+      .collect();
+    let workflow_section =
+      if Self::should_inject_studio_workflow_prompt(cur_user_text, &recent_group_users) {
+        Some(Self::build_studio_workflow_prompt().to_string())
+      } else {
+        None
+      };
     let note_section = if locked.store.settings.ai_note_access_enabled {
       Some(note_agent::build_note_index_prompt(&locked.store.notes))
     } else {
@@ -4167,7 +4244,7 @@ impl SessionManager {
       .and_then(|um| um.reply_to_id.as_deref())
       .and_then(|rid| group.messages[..cutoff].iter().find(|m| m.id == rid));
     let quoted_block = quoted_msg_opt.and_then(|qm| {
-      let text = if qm.role == "user" {
+      let mut text_opt = if qm.role == "user" {
         let stripped = Self::strip_routing_mentions(&qm.content, &member_pairs);
         let trimmed = stripped.trim();
         if trimmed.is_empty() {
@@ -4177,7 +4254,29 @@ impl SessionManager {
         }
       } else {
         Self::sanitize_history_assistant_text_with_limit(&qm.content, 2000)
-      }?;
+      };
+      if !qm.media.is_empty() {
+        let media_summary = qm
+          .media
+          .iter()
+          .map(|m| {
+            let lbl = m
+              .name
+              .as_deref()
+              .map(str::trim)
+              .filter(|s| !s.is_empty())
+              .unwrap_or("attachment");
+            format!("{lbl} ({})", m.kind)
+          })
+          .collect::<Vec<_>>()
+          .join(", ");
+        let media_note = format!("[附带媒体: {media_summary}]");
+        text_opt = Some(match text_opt {
+          Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+          _ => media_note,
+        });
+      }
+      let text = text_opt?;
       let speaker = if qm.role == "user" {
         "用户".to_string()
       } else {
@@ -4234,10 +4333,32 @@ impl SessionManager {
               && m.id != msg_id
               && m.status == GroupReplyStatus::Done
               && m.sender.as_ref().is_some_and(|s| s == mk)
-              && !m.content.trim().is_empty()
+              && (!m.content.trim().is_empty() || !m.media.is_empty())
           })
         {
-          if let Some(full_text) = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000) {
+          let mut block_text = Self::sanitize_history_assistant_text_with_limit(&latest.content, 2000);
+          if !latest.media.is_empty() {
+            let media_summary = latest
+              .media
+              .iter()
+              .map(|m| {
+                let lbl = m
+                  .name
+                  .as_deref()
+                  .map(str::trim)
+                  .filter(|s| !s.is_empty())
+                  .unwrap_or("attachment");
+                format!("{lbl} ({})", m.kind)
+              })
+              .collect::<Vec<_>>()
+              .join(", ");
+            let media_note = format!("[产出媒体: {media_summary}]");
+            block_text = Some(match block_text {
+              Some(existing) if !existing.trim().is_empty() => format!("{existing}\n{media_note}"),
+              _ => media_note,
+            });
+          }
+          if let Some(full_text) = block_text {
             seen_speakers.insert(base_mk);
             mentioned_msg_ids.insert(latest.id.clone());
             mentioned_blocks.push(if is_hark {
@@ -4323,6 +4444,9 @@ impl SessionManager {
       }
       if let Some(ref ns) = note_section {
         sys_sections.push(ns.clone());
+      }
+      if let Some(ref wf) = workflow_section {
+        sys_sections.push(wf.clone());
       }
       if let Some(ref ds) = desktop_section {
         sys_sections.push(ds.clone());
@@ -4520,6 +4644,9 @@ impl SessionManager {
     if include_note_section {
       if let Some(ns) = note_section {
         sys_sections.push(ns);
+      }
+      if let Some(wf) = workflow_section {
+        sys_sections.push(wf);
       }
       if let Some(ds) = desktop_section {
         sys_sections.push(ds);

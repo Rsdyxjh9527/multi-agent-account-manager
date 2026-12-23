@@ -50,7 +50,7 @@ const AUTO_ROUTE_STICKY_MAX_USED_PCT: u8 = 85;
 const AUTO_ROUTE_COOLDOWN_MS: u64 = 120_000;
 const LEFT_PANE_WIDTH: f64 = 340.0;
 #[cfg_attr(not(desktop), allow(dead_code))]
-const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 52.0;
+const DESKTOP_WEBVIEW_TOP_OFFSET: f64 = 130.0;
 #[cfg(desktop)]
 const DESKTOP_RIGHT_DRAWER_WIDTH: f64 = 258.0;
 #[cfg(desktop)]
@@ -58,6 +58,29 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 3;
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CloudAutoPushOutcome {
+  Skipped,
+  Succeeded,
+  RetryableError,
+  FatalPassphrase(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CloudAutoPushTrigger {
+  Dirty,
+  Periodic,
+  Immediate,
+}
+
+#[derive(Default)]
+pub(super) struct CloudAutoPushState {
+  last_push_at: Option<std::time::Instant>,
+  consecutive_failures: u32,
+  next_retry_at: Option<std::time::Instant>,
+  fatal_passphrase: Option<String>,
+}
 
 mod webview_scripts;
 use webview_scripts::*;
@@ -210,6 +233,7 @@ struct WarmDesktopEntry {
   watcher_running: bool,
   probe_notify: Arc<tokio::sync::Notify>,
   last_used_ms: u64,
+  proxy_timeout_deadline_ms: u64,
   alive_flag: Arc<AtomicBool>,
   suspended: Arc<AtomicBool>,
 }
@@ -763,6 +787,11 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "card_fill",
     "credit card",
     "credential",
+    "credential_selection_required",
+    "vault_preapproval",
+    "stripe_link_checkout_approval",
+    "payment_checkout",
+    "fill_envelope",
     "oauth_revoke",
     "account_delete",
     "rm -rf",
@@ -1085,6 +1114,7 @@ pub struct SessionManager {
   visible_extra_view_ids: Arc<std::sync::Mutex<HashSet<u64>>>,
   view_counter: AtomicU64,
   last_sync_timestamp: AtomicU64,
+  quota_refresh_running: AtomicBool,
   minimize_to_tray: AtomicBool,
   pub(crate) auto_approve: AtomicBool,
   ui_zoom_percent: AtomicU16,
@@ -1098,7 +1128,10 @@ pub struct SessionManager {
   last_pushed_mutation_version: AtomicU64,
   auth_sync_push_seq: AtomicU64,
   last_resume_pull_ms: AtomicU64,
+  last_events_resume_pull_ms: AtomicU64,
   webdav_sync_lock: tokio::sync::Mutex<()>,
+  cloud_push_state: std::sync::Mutex<CloudAutoPushState>,
+  sync_cookie_cache: std::sync::Mutex<HashMap<String, Vec<crate::platform::ImportedCookieSpec>>>,
   #[cfg(desktop)]
   download_counter: AtomicU64,
   #[cfg(desktop)]
@@ -1121,6 +1154,7 @@ pub struct SessionManager {
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
   pub(crate) cue_account_turn_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
   group_cue_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
+  group_muse_watchers: std::sync::Mutex<HashMap<(String, String), tokio::sync::watch::Sender<bool>>>,
   dot_followup_watchers: std::sync::Mutex<HashMap<String, (String, tokio::sync::watch::Sender<bool>)>>,
   group_webview_interactions:
     std::sync::Mutex<HashMap<String, tokio::sync::oneshot::Sender<(String, Option<String>)>>>,
@@ -1263,6 +1297,7 @@ impl SessionManager {
       visible_extra_view_ids: Arc::new(std::sync::Mutex::new(HashSet::new())),
       view_counter: AtomicU64::new(1),
       last_sync_timestamp: AtomicU64::new(0),
+      quota_refresh_running: AtomicBool::new(false),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
@@ -1276,7 +1311,10 @@ impl SessionManager {
       last_pushed_mutation_version: AtomicU64::new(0),
       auth_sync_push_seq: AtomicU64::new(0),
       last_resume_pull_ms: AtomicU64::new(0),
+      last_events_resume_pull_ms: AtomicU64::new(0),
       webdav_sync_lock: tokio::sync::Mutex::new(()),
+      cloud_push_state: std::sync::Mutex::new(CloudAutoPushState::default()),
+      sync_cookie_cache: std::sync::Mutex::new(HashMap::new()),
       #[cfg(desktop)]
       download_counter: AtomicU64::new(1),
       #[cfg(desktop)]
@@ -1298,6 +1336,7 @@ impl SessionManager {
       cue_listeners: std::sync::Mutex::new(HashMap::new()),
       cue_account_turn_locks: std::sync::Mutex::new(HashMap::new()),
       group_cue_watchers: std::sync::Mutex::new(HashMap::new()),
+      group_muse_watchers: std::sync::Mutex::new(HashMap::new()),
       dot_followup_watchers: std::sync::Mutex::new(HashMap::new()),
       group_webview_interactions: std::sync::Mutex::new(HashMap::new()),
       remote_tool_waiters: std::sync::Mutex::new(HashMap::new()),
@@ -1351,8 +1390,8 @@ impl SessionManager {
         desktop_top_offset: DESKTOP_WEBVIEW_TOP_OFFSET,
         desktop_right_inset: 0.0,
         desktop_bottom_inset: 0.0,
-        desktop_css_zoom_x: 1.0,
-        desktop_css_zoom_y: 1.0,
+        desktop_css_zoom_x: (initial_ui_zoom as f64) / 100.0,
+        desktop_css_zoom_y: (initial_ui_zoom as f64) / 100.0,
         #[cfg(desktop)]
         desktop_extra_webviews: Vec::new(),
         #[cfg(desktop)]
@@ -1605,6 +1644,11 @@ impl SessionManager {
         Arc::new(std::sync::Mutex::new(HashMap::new()));
       let msg_auto_counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
         Arc::new(std::sync::Mutex::new(HashMap::new()));
+      let mut idle_empty_polls: u32 = 0;
+      let mut last_target_sig: Vec<AccountKey> = Vec::new();
+      let mut last_cold_muse_sweep: Option<std::time::Instant> = None;
+      let mut cold_backoff: HashMap<AccountKey, (u32, std::time::Instant)> = HashMap::new();
+      let mut cold_cursor: usize = 0;
       loop {
         if !mgr.auto_approve.load(Ordering::SeqCst) {
           if let Ok(mut g) = triggered_waiting.lock() {
@@ -1613,6 +1657,11 @@ impl SessionManager {
           if let Ok(mut c) = msg_auto_counts.lock() {
             c.clear();
           }
+          idle_empty_polls = 0;
+          last_target_sig.clear();
+          last_cold_muse_sweep = None;
+          cold_backoff.clear();
+          cold_cursor = 0;
           tokio::time::sleep(std::time::Duration::from_secs(2)).await;
           continue;
         }
@@ -1628,7 +1677,15 @@ impl SessionManager {
           }
         }
         let now = now_ms();
-        let (targets, pending_group_approvals, pending_direct_approvals, resolving_muse_accounts) = {
+        let (
+          targets,
+          cold_targets_set,
+          pending_group_approvals,
+          pending_direct_approvals,
+          resolving_muse_accounts,
+          target_sig,
+          has_hot_muse_activity,
+        ) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
           let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
@@ -1669,7 +1726,19 @@ impl SessionManager {
             #[cfg(desktop)]
             let webview_open = true;
             if webview_open {
-              push_muse_target(&slot.account_key, true);
+              push_muse_target(&slot.account_key, false);
+            }
+          }
+          #[cfg(desktop)]
+          for (extra_key, _, _, _, _, _) in &locked.desktop_extra_webviews {
+            push_muse_target(extra_key, false);
+          }
+          #[cfg(desktop)]
+          for (k, entry) in &locked.warm_pool {
+            if entry.alive_flag.load(Ordering::SeqCst)
+              && !entry.suspended.load(Ordering::SeqCst)
+            {
+              push_muse_target(k, false);
             }
           }
           #[cfg(desktop)]
@@ -1752,8 +1821,90 @@ impl SessionManager {
               }
             }
           }
-          (out, group_ap, direct_ap, resolving_muse)
+          drop(push_muse_target);
+          let mut target_sig: Vec<AccountKey> = out.iter().map(|(k, _)| k.clone()).collect();
+          target_sig.sort_by(|a, b| {
+            a.provider_id
+              .as_str()
+              .cmp(b.provider_id.as_str())
+              .then_with(|| a.uuid.cmp(&b.uuid))
+          });
+          let mut cold_targets_set: HashSet<AccountKey> = HashSet::new();
+          let cold_interval = if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            std::time::Duration::from_secs(180)
+          } else {
+            std::time::Duration::from_secs(60)
+          };
+          let cold_due = last_cold_muse_sweep
+            .map(|ts| ts.elapsed() >= cold_interval)
+            .unwrap_or(true);
+          if cold_due {
+            last_cold_muse_sweep = Some(std::time::Instant::now());
+            let now_inst = std::time::Instant::now();
+            let mut eligible_cold: Vec<(AccountKey, Option<Url>)> = Vec::new();
+            for acc in &locked.store.accounts {
+              if acc.provider_id.is_muse() && acc.auth_state == AuthState::Authenticated {
+                let k = AccountKey {
+                  provider_id: acc.provider_id.clone(),
+                  uuid: acc.uuid.clone(),
+                };
+                if seen.contains(&k) {
+                  continue;
+                }
+                if cold_backoff
+                  .get(&k)
+                  .is_some_and(|(_, retry_at)| *retry_at > now_inst)
+                {
+                  continue;
+                }
+                if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+                  eligible_cold.push((k, proxy));
+                }
+              }
+            }
+            const MAX_COLD_SWEEP_BATCH: usize = 6;
+            let total_cold = eligible_cold.len();
+            if total_cold > 0 {
+              let start = cold_cursor % total_cold;
+              let take_n = total_cold.min(MAX_COLD_SWEEP_BATCH);
+              for i in 0..take_n {
+                let (k, proxy) = eligible_cold[(start + i) % total_cold].clone();
+                if seen.insert(k.clone()) {
+                  cold_targets_set.insert(k.clone());
+                  out.push((k, proxy));
+                }
+              }
+              cold_cursor = (start + take_n) % total_cold;
+            }
+          }
+          #[cfg(desktop)]
+          let has_in_flight_group_muse = locked
+            .in_flight_group_members
+            .keys()
+            .any(|k| k.provider_id.is_muse());
+          #[cfg(not(desktop))]
+          let has_in_flight_group_muse = false;
+          let has_hot_muse_activity = !group_ap.is_empty()
+            || !direct_ap.is_empty()
+            || locked
+              .recent_muse_activity_ms
+              .values()
+              .any(|ts| now.saturating_sub(*ts) <= 120_000)
+            || has_in_flight_group_muse;
+          (
+            out,
+            cold_targets_set,
+            group_ap,
+            direct_ap,
+            resolving_muse,
+            target_sig,
+            has_hot_muse_activity,
+          )
         };
+        if target_sig != last_target_sig {
+          idle_empty_polls = 0;
+          last_target_sig = target_sig;
+        }
 
         for (gid, mid, aid, decision) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
@@ -1796,22 +1947,113 @@ impl SessionManager {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
+        let mut any_resolved = false;
+        let mut any_has_more = false;
+        let mut active_approval_keys: Vec<AccountKey> = Vec::new();
+        let sem = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut handles = Vec::with_capacity(targets.len());
         for (key, proxy_url) in targets {
-          let cookie_header = mgr
-            .read_protocol_cookie_header_for_key(&app, &key)
+          let Ok(permit) = sem.clone().acquire_owned().await else {
+            break;
+          };
+          let is_cold = cold_targets_set.contains(&key);
+          let timeout_secs = if is_cold { 15 } else { 38 };
+          let mgr_item = Arc::clone(&mgr);
+          let app_item = app.clone();
+          handles.push(tauri::async_runtime::spawn(async move {
+            let _permit = permit;
+            let cookie_header = mgr_item
+              .read_protocol_cookie_header_no_spawn(&app_item, &key)
+              .await
+              .unwrap_or_default();
+            if cookie_header.trim().is_empty() {
+              return (key, is_cold, 0usize, false, true);
+            }
+            match tokio::time::timeout(
+              std::time::Duration::from_secs(timeout_secs),
+              crate::protocol_muse::poll_and_decide_pending_approvals(
+                proxy_url.as_ref(),
+                &cookie_header,
+                pick_muse_auto_approve_decision,
+              ),
+            )
             .await
-            .unwrap_or_default();
-          if cookie_header.trim().is_empty() {
-            continue;
-          }
-          let _ = crate::protocol_muse::poll_and_decide_pending_approvals(
-            proxy_url.as_ref(),
-            &cookie_header,
-            pick_muse_auto_approve_decision,
-          )
-          .await;
+            {
+              Ok(Ok((count, has_more))) => (key, is_cold, count, has_more, false),
+              Ok(Err(_)) => {
+                mgr_item.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+                (key, is_cold, 0usize, false, true)
+              }
+              Err(_) => (key, is_cold, 0usize, false, true),
+            }
+          }));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        for handle in handles {
+          if let Ok((key, is_cold, count, has_more, failed)) = handle.await {
+            let base_k = base_account_key(&key);
+            if failed {
+              if is_cold {
+                let next_fails = cold_backoff
+                  .get(&base_k)
+                  .map(|(f, _)| f.saturating_add(1))
+                  .unwrap_or(1);
+                let backoff_secs = match next_fails {
+                  1 => 60,
+                  2 => 180,
+                  3 => 600,
+                  _ => 1800,
+                };
+                cold_backoff.insert(
+                  base_k,
+                  (
+                    next_fails,
+                    std::time::Instant::now() + std::time::Duration::from_secs(backoff_secs),
+                  ),
+                );
+              }
+            } else {
+              cold_backoff.remove(&base_k);
+              if count > 0 || has_more {
+                if count > 0 {
+                  any_resolved = true;
+                }
+                if has_more {
+                  any_has_more = true;
+                }
+                active_approval_keys.push(base_k);
+              }
+            }
+          }
+        }
+        if !active_approval_keys.is_empty() {
+          let ts = now_ms();
+          let mut locked = mgr.inner.lock().await;
+          for k in active_approval_keys {
+            locked.recent_muse_activity_ms.insert(k, ts);
+          }
+          locked
+            .recent_muse_activity_ms
+            .retain(|_, t| ts.saturating_sub(*t) <= 300_000);
+        }
+        if any_has_more {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        } else if any_resolved || has_hot_muse_activity {
+          idle_empty_polls = 0;
+          tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+        } else {
+          idle_empty_polls = idle_empty_polls.saturating_add(1);
+          if cfg!(desktop) && !mgr.main_window_focused.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+          } else {
+            let delay_ms = match idle_empty_polls {
+              1 => 5_000,
+              2 => 10_000,
+              _ => 15_000,
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+          }
+        }
       }
     });
   }
@@ -1830,20 +2072,26 @@ impl SessionManager {
     tauri::async_runtime::spawn(async move {
       let mut tick_idx: u64 = 0;
       loop {
-        let notify_enabled = {
+        let (notify_enabled, only_when_background) = {
           let locked = mgr.inner.lock().await;
           let s = &locked.store.settings;
-          s.reply_notification_enabled || s.reply_sound_enabled
+          (
+            s.reply_notification_enabled || s.reply_sound_enabled,
+            s.notify_only_when_background,
+          )
         };
         if !notify_enabled {
           tokio::time::sleep(std::time::Duration::from_secs(3)).await;
           continue;
         }
 
+        let win_focused = mgr.main_window_focused.load(Ordering::SeqCst);
         let targets: Vec<(AccountKey, String, String, String)> = {
           let now = now_ms();
-          let slow_tick = tick_idx % 6 == 0;
+          let slow_tick = tick_idx % 4 == 0;
           let locked = mgr.inner.lock().await;
+          let has_extra =
+            !locked.desktop_extra_blocked && !locked.desktop_extra_webviews.is_empty();
           let mut out = Vec::new();
           for (key, entry) in &locked.warm_pool {
             if !entry.paint_ready || entry.suspended.load(Ordering::SeqCst) {
@@ -1852,13 +2100,22 @@ impl SessionManager {
             if locked.in_flight_group_members.keys().any(|k| base_account_key(k) == *key) {
               continue;
             }
+            let is_same_active_chat = locked.active_group_id.is_none()
+              && !has_extra
+              && locked
+                .active_slot
+                .as_ref()
+                .is_some_and(|s| &s.account_key == key);
+            if only_when_background && win_focused && is_same_active_chat && !slow_tick {
+              continue;
+            }
             let is_visible = locked
               .active_slot
               .as_ref()
               .is_some_and(|s| &s.account_key == key)
               || (!locked.desktop_extra_blocked
                 && locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == key));
-            if !is_visible && now.saturating_sub(entry.last_used_ms) > 5 * 60_000 && !slow_tick {
+            if !is_visible && now.saturating_sub(entry.last_used_ms) > 2 * 60_000 && !slow_tick {
               continue;
             }
             let Some(acc) = locked
@@ -1885,7 +2142,8 @@ impl SessionManager {
           out
         };
 
-        if !targets.is_empty() {
+        let had_targets = !targets.is_empty();
+        if had_targets {
           for (key, label, short_name, alias) in targets {
             let Some(wv) = app.get_webview(&label) else {
               continue;
@@ -1919,7 +2177,7 @@ impl SessionManager {
         }
 
         tick_idx = tick_idx.wrapping_add(1);
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(if had_targets { 3500 } else { 5000 })).await;
       }
     });
   }
@@ -1936,6 +2194,7 @@ impl SessionManager {
 
   pub fn set_ui_language(&self, english: bool) {
     self.ui_english.store(english, Ordering::Relaxed);
+    crate::welfare::set_ui_language(english);
   }
 
   fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
@@ -1973,6 +2232,25 @@ impl SessionManager {
 
   pub(crate) fn mark_store_dirty(&self) {
     self.store_mutation_version.fetch_add(1, Ordering::SeqCst);
+  }
+
+  pub(super) fn reset_cloud_auto_push_backoff(&self) {
+    let mut st = self
+      .cloud_push_state
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    st.consecutive_failures = 0;
+    st.next_retry_at = None;
+    st.fatal_passphrase = None;
+  }
+
+  pub(super) fn invalidate_sync_cookie_cache(&self, key: &AccountKey) {
+    let key_str = format!("{}:{}", key.provider_id.as_str(), key.uuid);
+    let mut cache = self
+      .sync_cookie_cache
+      .lock()
+      .unwrap_or_else(|e| e.into_inner());
+    cache.remove(&key_str);
   }
 
   fn send_system_notification(app: &AppHandle, notif_id: i32, title: &str, body: &str) {
@@ -2597,7 +2875,7 @@ impl SessionManager {
     if account.proxy_pool_id.is_none()
       && account.proxy_via_relay
       && !resolved_single.trim().is_empty()
-      && store.settings.relay_proxy.enabled
+      && (store.settings.relay_proxy.enabled || account.proxy_relay_url.is_some())
     {
       if let Some(chained) = crate::singbox_sidecar::get_chained_account_proxy(&account.uuid) {
         let local_url = crate::proxy_bridge::resolve_pool_http_proxy(
@@ -2610,16 +2888,24 @@ impl SessionManager {
         return Ok(Some(local_url));
       }
       #[cfg(any(desktop, mobile))]
-      if crate::singbox_sidecar::resolve_relay_outbound(
-        &store.settings.relay_proxy,
-        &store.proxy_pools,
-      )
-      .is_some()
+      if account.proxy_relay_url.is_some()
+        || crate::singbox_sidecar::resolve_relay_outbound(
+          &store.settings.relay_proxy,
+          &store.proxy_pools,
+        )
+        .is_some()
       {
         return Err("中转链式代理未就绪，已阻止绕过中转直连".to_string());
       }
     }
-    platform::parse_account_proxy(&resolved_single)
+    let parsed = platform::parse_account_proxy(&resolved_single)?;
+    if account.proxy_skip_system_proxy {
+      if let Some(ref upstream) = parsed {
+        let local_url = crate::proxy_bridge::resolve_local_http_proxy_direct(upstream)?;
+        return Ok(Some(local_url));
+      }
+    }
+    Ok(parsed)
   }
 
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -2728,13 +3014,14 @@ impl SessionManager {
   fn sync_chained_account_routes(store: &AccountsStoreFile) {
     for acc in &store.accounts {
       if acc.proxy_pool_id.is_none() && acc.proxy_via_relay {
-        let urls: Vec<Url> = if store.settings.relay_proxy.enabled {
-          crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
-            .into_iter()
-            .collect()
-        } else {
-          Vec::new()
-        };
+        let urls: Vec<Url> =
+          if store.settings.relay_proxy.enabled || acc.proxy_relay_url.is_some() {
+            crate::singbox_sidecar::get_chained_account_proxy(&acc.uuid)
+              .into_iter()
+              .collect()
+          } else {
+            Vec::new()
+          };
         crate::proxy_bridge::update_account_pool_route_if_present(
           &acc.uuid,
           "__relay_chain__",
@@ -2885,7 +3172,7 @@ impl SessionManager {
         if local_mcp_cfg.enabled {
           self
             .local_mcp
-            .sync_with_config(Arc::clone(self), local_mcp_cfg)
+            .sync_with_config(app.clone(), Arc::clone(self), local_mcp_cfg)
             .await;
         }
       }
@@ -2957,7 +3244,8 @@ impl SessionManager {
     let mgr_sh_dirty = Arc::clone(self);
     let app_sh_dirty = app.clone();
     tauri::async_runtime::spawn(async move {
-      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3));
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+      interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
       interval.tick().await;
       loop {
         interval.tick().await;
@@ -2982,8 +3270,9 @@ impl SessionManager {
         if !sh_ready {
           continue;
         }
-        tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-        mgr_sh_dirty.run_cloud_auto_push(&app_sh_dirty, true).await;
+        let _ = mgr_sh_dirty
+          .run_cloud_auto_push(&app_sh_dirty, CloudAutoPushTrigger::Dirty)
+          .await;
       }
     });
 
@@ -3020,6 +3309,9 @@ impl SessionManager {
             .await;
         }
       }
+      mgr_periodic
+        .refresh_web_accounts_quota_via_api(&app_periodic, false)
+        .await;
 
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
@@ -3032,8 +3324,8 @@ impl SessionManager {
         if interval_mins > 0 {
           mgr_periodic.trigger_silent_sync(&app_periodic, false).await;
         }
-        mgr_periodic
-          .run_cloud_auto_push(&app_periodic, false)
+        let _ = mgr_periodic
+          .run_cloud_auto_push(&app_periodic, CloudAutoPushTrigger::Periodic)
           .await;
       }
     });
@@ -3047,6 +3339,102 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr_gemini.run_gemini_keepalive_tick(&app_gemini).await;
+        }
+      });
+    }
+
+    #[cfg(desktop)]
+    {
+      let mgr_cache = Arc::clone(self);
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        let app_data_dir = {
+          let locked = mgr_cache.inner.lock().await;
+          locked.app_data_dir.clone()
+        };
+        let (orphan_candidates, cold_candidates) = {
+          let dir_scan = app_data_dir.clone();
+          let locked_snapshot = {
+            let locked = mgr_cache.inner.lock().await;
+            let mut valid: HashSet<String> = locked
+              .store
+              .accounts
+              .iter()
+              .map(|a| a.uuid.to_ascii_lowercase())
+              .collect();
+            for k in &locked.store.pending_cleanup {
+              valid.insert(k.uuid.to_ascii_lowercase());
+            }
+            let mut active: HashSet<String> = locked
+              .warm_pool
+              .keys()
+              .map(|k| k.uuid.to_ascii_lowercase())
+              .collect();
+            if let Some(ref slot) = locked.active_slot {
+              active.insert(slot.account_key.uuid.to_ascii_lowercase());
+            }
+            for (ek, ..) in &locked.desktop_extra_webviews {
+              active.insert(ek.uuid.to_ascii_lowercase());
+            }
+            (valid, active)
+          };
+          tokio::task::spawn_blocking(move || {
+            SessionManager::scan_desktop_profile_cache_candidates(
+              &dir_scan,
+              &locked_snapshot.0,
+              &locked_snapshot.1,
+            )
+          })
+          .await
+          .unwrap_or_default()
+        };
+        if orphan_candidates.is_empty() && cold_candidates.is_empty() {
+          return;
+        }
+        let (safe_orphans, safe_cold_subdirs) = {
+          let locked = mgr_cache.inner.lock().await;
+          let mut valid: HashSet<String> = locked
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.uuid.to_ascii_lowercase())
+            .collect();
+          for k in &locked.store.pending_cleanup {
+            valid.insert(k.uuid.to_ascii_lowercase());
+          }
+          let mut active: HashSet<String> = locked
+            .warm_pool
+            .keys()
+            .map(|k| k.uuid.to_ascii_lowercase())
+            .collect();
+          if let Some(ref slot) = locked.active_slot {
+            active.insert(slot.account_key.uuid.to_ascii_lowercase());
+          }
+          for (ek, ..) in &locked.desktop_extra_webviews {
+            active.insert(ek.uuid.to_ascii_lowercase());
+          }
+          let orphans: Vec<PathBuf> = orphan_candidates
+            .into_iter()
+            .filter(|(uuid, _)| !valid.contains(uuid) && !active.contains(uuid))
+            .map(|(_, path)| path)
+            .collect();
+          let cold: Vec<PathBuf> = cold_candidates
+            .into_iter()
+            .filter(|(uuid, _)| !active.contains(uuid))
+            .map(|(_, path)| path)
+            .collect();
+          (orphans, cold)
+        };
+        if !safe_orphans.is_empty() || !safe_cold_subdirs.is_empty() {
+          let _ = tokio::task::spawn_blocking(move || {
+            for p in safe_orphans {
+              let _ = std::fs::remove_dir_all(&p);
+            }
+            for sub in safe_cold_subdirs {
+              let _ = std::fs::remove_dir_all(&sub);
+            }
+          })
+          .await;
         }
       });
     }
@@ -3178,6 +3566,12 @@ impl SessionManager {
       #[cfg(target_os = "macos")]
       platform::detach_macos_navigation_delegate(&wv);
       let _ = wv.close();
+    }
+    #[cfg(target_os = "macos")]
+    if !platform::macos_supports_persistent_data_stores() {
+      if let Ok(parsed_uuid) = Uuid::parse_str(&entry.account_key.uuid) {
+        platform::unregister_macos13_webview_store(parsed_uuid);
+      }
     }
   }
 
@@ -3335,6 +3729,121 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn effective_max_warm_views(settings: &AppSettings) -> usize {
     normalize_max_warm_desktop_views(settings.max_warm_desktop_views) as usize
+  }
+
+  #[cfg(desktop)]
+  fn dir_total_bytes(path: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else {
+      return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else {
+        continue;
+      };
+      if ft.is_symlink() {
+        continue;
+      }
+      if ft.is_file() {
+        if let Ok(meta) = entry.metadata() {
+          total = total.saturating_add(meta.len());
+        }
+      } else if ft.is_dir() {
+        total = total.saturating_add(Self::dir_total_bytes(&entry.path()));
+      }
+    }
+    total
+  }
+
+  #[cfg(desktop)]
+  fn scan_desktop_profile_cache_candidates(
+    app_data_dir: &Path,
+    valid_uuids: &HashSet<String>,
+    active_uuids: &HashSet<String>,
+  ) -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
+    const PER_ACCOUNT_CACHE_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
+    const TOTAL_COLD_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
+    const CACHE_SUBDIRS: &[&str] = &[
+      "EBWebView/Default/Cache",
+      "EBWebView/Default/Code Cache",
+      "EBWebView/Default/GPUCache",
+      "EBWebView/Default/GrShaderCache",
+      "EBWebView/Default/DawnGraphiteCache",
+      "EBWebView/Default/DawnWebGPUCache",
+      "EBWebView/Default/Service Worker/CacheStorage",
+      "EBWebView/Default/Service Worker/ScriptCache",
+    ];
+    let profiles_dir = app_data_dir.join("profiles");
+    let Ok(rd) = std::fs::read_dir(&profiles_dir) else {
+      return (Vec::new(), Vec::new());
+    };
+    let now_sys = std::time::SystemTime::now();
+    let mut orphan_paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut cold_subdirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut cold_profiles: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut total_cold_bytes: u64 = 0;
+    for entry in rd.flatten() {
+      let Ok(ft) = entry.file_type() else {
+        continue;
+      };
+      if !ft.is_dir() || ft.is_symlink() {
+        continue;
+      }
+      let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+      if Uuid::parse_str(&name).is_err() {
+        continue;
+      }
+      let path = entry.path();
+      let age = entry
+        .metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| now_sys.duration_since(t).ok())
+        .unwrap_or_default();
+      if !valid_uuids.contains(&name) && !active_uuids.contains(&name) {
+        if age >= std::time::Duration::from_secs(600) {
+          orphan_paths.push((name, path));
+        }
+        continue;
+      }
+      if active_uuids.contains(&name) || age < std::time::Duration::from_secs(120) {
+        continue;
+      }
+      let mut cache_bytes: u64 = 0;
+      for rel in CACHE_SUBDIRS {
+        let sub = path.join(rel);
+        if sub.is_dir() {
+          cache_bytes = cache_bytes.saturating_add(Self::dir_total_bytes(&sub));
+        }
+      }
+      if cache_bytes > PER_ACCOUNT_CACHE_LIMIT_BYTES {
+        for rel in CACHE_SUBDIRS {
+          let sub = path.join(rel);
+          if sub.is_dir() {
+            cold_subdirs.push((name.clone(), sub));
+          }
+        }
+      } else if cache_bytes > 0 {
+        total_cold_bytes = total_cold_bytes.saturating_add(cache_bytes);
+        cold_profiles.push((name, path, cache_bytes));
+      }
+    }
+    if total_cold_bytes > TOTAL_COLD_CACHE_LIMIT_BYTES {
+      cold_profiles.sort_by(|a, b| b.2.cmp(&a.2));
+      for (name, path, bytes) in cold_profiles {
+        if total_cold_bytes <= TOTAL_COLD_CACHE_LIMIT_BYTES {
+          break;
+        }
+        for rel in CACHE_SUBDIRS {
+          let sub = path.join(rel);
+          if sub.is_dir() {
+            cold_subdirs.push((name.clone(), sub));
+          }
+        }
+        total_cold_bytes = total_cold_bytes.saturating_sub(bytes);
+      }
+    }
+    (orphan_paths, cold_subdirs)
   }
 
   #[cfg(desktop)]
@@ -3674,8 +4183,8 @@ impl SessionManager {
       (phys_size.height as f64) / scale,
     );
 
-    let zoom_x = locked.desktop_css_zoom_x.clamp(0.5, 3.0);
-    let zoom_y = locked.desktop_css_zoom_y.clamp(0.5, 3.0);
+    let zoom_x = locked.desktop_css_zoom_x.clamp(0.7, 1.6);
+    let zoom_y = locked.desktop_css_zoom_y.clamp(0.7, 1.6);
     let left_pane_w = (locked.desktop_left_pane_width * zoom_x).clamp(0.0, (win_w - 240.0).max(0.0));
     let top_offset_w = (locked.desktop_top_offset * zoom_y).clamp(0.0, (win_h - 120.0).max(0.0));
     let left_phys = ((left_pane_w * scale).round().max(0.0) as u32).min(phys_size.width);
@@ -3839,6 +4348,7 @@ impl SessionManager {
       }
     }
 
+    #[cfg(not(windows))]
     let has_active_committed = active_committed_label.is_some();
     if let Some(active_label) = active_committed_label {
       let active_in_extra = locked
@@ -3855,7 +4365,7 @@ impl SessionManager {
             if locked.modal_active && extra_rects.is_empty() {
               if let Some(mgr_wv) = app.get_webview("manager") {
                 platform::raise_desktop_webview_to_front(&mgr_wv);
-                let _ = mgr_wv.set_focus();
+                platform::focus_desktop_webview(&mgr_wv);
               }
             }
           } else {
@@ -3887,6 +4397,9 @@ impl SessionManager {
     } else if extra_rects.is_empty() {
       if let Some(mgr_wv) = app.get_webview("manager") {
         platform::raise_desktop_webview_to_front(&mgr_wv);
+        if locked.modal_active || main_win.is_focused().unwrap_or(false) {
+          platform::focus_desktop_webview(&mgr_wv);
+        }
         #[cfg(target_os = "macos")]
         {
           if let Some(loading_label) =
@@ -3952,6 +4465,7 @@ impl SessionManager {
           }
         }
       }
+      #[cfg(not(windows))]
       if extra_rects.is_empty() && (!has_active_committed || locked.modal_active) {
         if let Some(mgr_wv) = app.get_webview("manager") {
           platform::raise_desktop_webview_to_front(&mgr_wv);

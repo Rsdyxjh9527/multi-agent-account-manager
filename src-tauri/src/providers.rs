@@ -454,14 +454,12 @@ pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
 }
 
 pub fn all_provider_infos() -> Vec<ProviderInfo> {
-  let mut list: Vec<ProviderInfo> = builtin_provider_specs()
+  // Muse-only personal build: expose only the Muse provider.
+  builtin_provider_specs()
     .into_iter()
+    .filter(|p| p.info.id.is_muse())
     .map(|p| p.info)
-    .collect();
-  if let Ok(guard) = custom_registry().read() {
-    list.extend(guard.iter().map(|p| p.info.clone()));
-  }
-  list
+    .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

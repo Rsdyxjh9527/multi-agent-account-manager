@@ -226,6 +226,9 @@ pub const MIN_UI_ZOOM_PERCENT: u16 = 70;
 pub const MAX_UI_ZOOM_PERCENT: u16 = 150;
 pub const MIN_WARM_DESKTOP_VIEWS: u8 = 2;
 pub const MAX_WARM_DESKTOP_VIEWS_LIMIT: u8 = 24;
+#[cfg(windows)]
+pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 4;
+#[cfg(not(windows))]
 pub const DEFAULT_WARM_DESKTOP_VIEWS: u8 = 10;
 pub const DEFAULT_IDLE_RECLAIM_MINS: u16 = 30;
 pub const MAX_IDLE_RECLAIM_MINS: u16 = 180;
@@ -560,6 +563,10 @@ pub struct LocalGatewayPool {
   pub account_keys: Vec<String>,
 }
 
+fn default_gateway_error_cooldown_secs() -> u64 {
+  60
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalGatewayConfig {
@@ -572,6 +579,12 @@ pub struct LocalGatewayConfig {
   #[serde(default)]
   pub api_key: String,
   #[serde(default)]
+  pub media_enabled: bool,
+  #[serde(default)]
+  pub min_account_interval_secs: u64,
+  #[serde(default = "default_gateway_error_cooldown_secs")]
+  pub error_cooldown_secs: u64,
+  #[serde(default)]
   pub pools: Vec<LocalGatewayPool>,
 }
 
@@ -582,6 +595,9 @@ impl Default for LocalGatewayConfig {
       port: default_local_gateway_port(),
       allow_lan: false,
       api_key: String::new(),
+      media_enabled: false,
+      min_account_interval_secs: 0,
+      error_cooldown_secs: default_gateway_error_cooldown_secs(),
       pools: Vec::new(),
     }
   }
@@ -596,6 +612,14 @@ pub struct LocalGatewayStatus {
   pub port: u16,
   pub allow_lan: bool,
   pub api_key: String,
+  #[serde(default)]
+  pub media_enabled: bool,
+  #[serde(default)]
+  pub min_account_interval_secs: u64,
+  #[serde(default = "default_gateway_error_cooldown_secs")]
+  pub error_cooldown_secs: u64,
+  #[serde(default)]
+  pub cooling_accounts: usize,
   pub base_url: String,
   #[serde(default)]
   pub lan_urls: Vec<String>,
@@ -946,12 +970,32 @@ pub struct CueAgentProfile {
   pub role_prompt: Option<String>,
 }
 
+pub fn normalize_account_email(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() || trimmed.len() > 120 || trimmed.chars().any(char::is_whitespace) {
+    return None;
+  }
+  let (local, domain) = trimmed.split_once('@')?;
+  if local.is_empty()
+    || domain.is_empty()
+    || domain.contains('@')
+    || !domain.contains('.')
+    || domain.starts_with('.')
+    || domain.ends_with('.')
+  {
+    return None;
+  }
+  Some(trimmed.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountRecord {
   pub provider_id: ProviderId,
   pub uuid: String,
   pub alias: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub account_email: Option<String>,
   pub created_at_ms: u64,
   #[serde(default)]
   pub auto_alias: bool,
@@ -959,6 +1003,10 @@ pub struct AccountRecord {
   pub proxy_url: Option<String>,
   #[serde(default)]
   pub proxy_via_relay: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub proxy_relay_url: Option<String>,
+  #[serde(default)]
+  pub proxy_skip_system_proxy: bool,
   #[serde(default)]
   pub proxy_pool_id: Option<String>,
   #[serde(default)]
@@ -1446,6 +1494,8 @@ pub struct GroupReplyTask {
   pub worker_label: Option<(String, String)>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub task_card_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub source_msg_id: Option<String>,
 }
 
 impl GroupReplyTask {
@@ -1465,6 +1515,7 @@ impl GroupReplyTask {
       has_dispatch: false,
       worker_label: None,
       task_card_id: None,
+      source_msg_id: None,
     }
   }
 }
@@ -2025,7 +2076,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("账号 {}", &uuid[..8]));
+        .unwrap_or_else(|| format!("账号 {}", uuid.chars().take(8).collect::<String>()));
       let created_at_ms = item_obj
         .get("createdAtMs")
         .or_else(|| item_obj.get("created_at_ms"))
@@ -2143,6 +2194,26 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       } else {
         false
       };
+      let proxy_relay_url = if proxy_pool_id.is_none() && proxy_url.is_some() && proxy_via_relay {
+        item_obj
+          .get("proxyRelayUrl")
+          .or_else(|| item_obj.get("proxy_relay_url"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      } else {
+        None
+      };
+      let proxy_skip_system_proxy = if proxy_pool_id.is_none() && proxy_url.is_some() && !proxy_via_relay {
+        item_obj
+          .get("proxySkipSystemProxy")
+          .or_else(|| item_obj.get("proxy_skip_system_proxy"))
+          .and_then(|v| v.as_bool())
+          .unwrap_or(false)
+      } else {
+        false
+      };
       let cue_agents = item_obj
         .get("cueAgents")
         .or_else(|| item_obj.get("cue_agents"))
@@ -2160,15 +2231,24 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .or_else(|| item_obj.get("auth_updated_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+      let account_email = item_obj
+        .get("accountEmail")
+        .or_else(|| item_obj.get("account_email"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_account_email)
+        .or_else(|| normalize_account_email(&alias));
 
       accounts.push(AccountRecord {
         provider_id,
         uuid,
         alias,
+        account_email,
         created_at_ms,
         auto_alias,
         proxy_url,
         proxy_via_relay,
+        proxy_relay_url,
+        proxy_skip_system_proxy,
         proxy_pool_id,
         proxy_pool_node_id,
         proxy_session_nonce,
@@ -2673,6 +2753,8 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
           parsed_gw.port = default_local_gateway_port();
         }
         parsed_gw.api_key = parsed_gw.api_key.trim().to_string();
+        parsed_gw.min_account_interval_secs = parsed_gw.min_account_interval_secs.min(600);
+        parsed_gw.error_cooldown_secs = parsed_gw.error_cooldown_secs.clamp(5, 3600);
         let mut seen_pool_ids = HashSet::new();
         parsed_gw.pools.retain_mut(|pool| {
           pool.id = pool.id.trim().to_string();
@@ -3604,7 +3686,10 @@ fn validate_legacy_counts(raw: &Value, store: &AccountsStoreFile) -> Result<(), 
 }
 
 pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
-  let (storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  let (mut storage, mut store, mut startup_notice) = AccountStorage::open(path);
+  if crate::self_hosted_sync::migrate_legacy_official_server_urls(&mut store) {
+    let _ = storage.save(&mut store, MessageWrites::Unchanged);
+  }
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
@@ -4315,7 +4400,7 @@ mod tests {
       "settings": {}
     });
     let (def_store, _) = migrate_from_value(empty_val).expect("migrate defaults");
-    assert_eq!(def_store.settings.max_warm_desktop_views, 10);
+    assert_eq!(def_store.settings.max_warm_desktop_views, super::DEFAULT_WARM_DESKTOP_VIEWS);
     assert_eq!(def_store.settings.idle_reclaim_mins, 30);
 
     let low_val = json!({

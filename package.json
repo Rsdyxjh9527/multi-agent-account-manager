@@ -1,7 +1,7 @@
 {
-  "name": "multi-agent-account-manager",
+  "name": "muse-only-account-manager",
   "private": true,
-  "version": "0.9.5",
+  "version": "0.9.14",
   "homepage": "https://diehao.ldjx7.qzz.io",
   "type": "module",
   "scripts": {
