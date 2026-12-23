@@ -1596,7 +1596,8 @@ class AccountWebActivity : AppCompatActivity() {
                 dp(10) + sysBars.right,
                 dp(6),
             )
-            contentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
+            // 顶栏移除后网页顶到屏幕最上方，会被状态栏盖住：顶部留出状态栏高度。
+            contentFrame.setPadding(sysBars.left, sysBars.top, sysBars.right, bottomInset)
             popupWebContainer.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
             val lp = downloadBannerRoot.layoutParams as FrameLayout.LayoutParams
             lp.setMargins(sysBars.left + dp(10), 0, sysBars.right + dp(10), bottomInset + dp(10))
