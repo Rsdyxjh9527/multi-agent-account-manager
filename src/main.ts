@@ -5474,7 +5474,7 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   const task = (async () => {
     try {
       const loggedInAtStart = Boolean(snapshot?.cloudAccount?.loggedIn);
-      const [sp, lt, winsRes] = await Promise.all([
+      const [, lt, winsRes] = await Promise.all([
         invoke<SponsorsPayload>("get_sponsors", { force }).catch(() => null),
         invoke<LotteryCurrentPayload>("get_current_lottery", { force }).catch(() => null),
         loggedInAtStart
