@@ -1431,7 +1431,10 @@ class AccountWebActivity : AppCompatActivity() {
 
         contentFrame.addView(loadingView)
         contentFrame.addView(mainWebContainer)
-        column.addView(topBar)
+        // 顶栏已移除（2026-12-23 用户要求：不要「← 账号 / 标题 / 刷新」那一栏，
+        // 网页占满全屏；返回账号列表改用系统返回键，见 onBackPressedDispatcher）。
+        // topBar/backBtn/headerTitleView/refreshBtn 仍创建但不再挂到界面上，
+        // 其它引用它们的地方（bindSessionSpec 设置文案等）不受影响。
         column.addView(contentFrame)
 
         popupOverlayRoot = LinearLayout(this).apply {
