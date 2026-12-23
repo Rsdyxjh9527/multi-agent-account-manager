@@ -8,8 +8,8 @@ on:
       android_variant:
         description: Android build type
         type: choice
-        options: [debug, release]
-        default: debug
+        options: [release, debug]
+        default: release
         required: true
 
 permissions:
@@ -29,7 +29,7 @@ jobs:
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
       CARGO_PROFILE_RELEASE_PANIC: abort
       CARGO_PROFILE_RELEASE_STRIP: "true"
-      APK_VARIANT: ${{ inputs.android_variant || 'debug' }}
+      APK_VARIANT: ${{ inputs.android_variant || 'release' }}
     steps:
       - uses: actions/checkout@v7
         with:
