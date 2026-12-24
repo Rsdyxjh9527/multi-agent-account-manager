@@ -1235,6 +1235,13 @@ class AccountWebActivity : AppCompatActivity() {
                         destroyPopupWebView()
                         return
                     }
+                    // 旁聊天/其他界面：网页内还有历史记录时，先在网页内返回到主聊天界面，
+                    // 只有回到入口页（无历史可退）才走下面的二次返回确认。
+                    val wv = mainWebView
+                    if (wv != null && wv.canGoBack()) {
+                        wv.goBack()
+                        return
+                    }
                     // 确认框已弹出时再按一次返回 = 确认返回。
                     if (exitConfirmDialog?.isShowing == true) {
                         exitConfirmDialog?.dismiss()
