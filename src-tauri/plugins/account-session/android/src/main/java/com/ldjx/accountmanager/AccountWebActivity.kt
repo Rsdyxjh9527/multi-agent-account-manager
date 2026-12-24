@@ -21,6 +21,7 @@ import android.text.TextUtils
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.DownloadListener
@@ -91,6 +92,8 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    // 防手滑误触返回：第一次按返回只弹无按钮提示框，弹窗期间再按一次返回才回账户列表。
+    private var exitConfirmDialog: AlertDialog? = null
 
     private var currentSpec: AndroidAccountSessionSpec? = null
     private var mainWebView: WebView? = null
@@ -1232,7 +1235,14 @@ class AccountWebActivity : AppCompatActivity() {
                         destroyPopupWebView()
                         return
                     }
-                    returnToAccountList()
+                    // 确认框已弹出时再按一次返回 = 确认返回。
+                    if (exitConfirmDialog?.isShowing == true) {
+                        exitConfirmDialog?.dismiss()
+                        exitConfirmDialog = null
+                        returnToAccountList()
+                        return
+                    }
+                    showExitConfirmDialog()
                 }
             },
         )
@@ -1278,6 +1288,8 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         val spec = currentSpec
+        exitConfirmDialog?.dismiss()
+        exitConfirmDialog = null
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
         releaseSessionViews()
@@ -2282,9 +2294,35 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
+    private fun showExitConfirmDialog() {
+        if (isFinishing || isDestroyed) return
+        if (exitConfirmDialog?.isShowing == true) return
+        // 无按钮提示框：弹窗期间再按一次返回 = 确认回账户管理页；
+        // 点弹窗外面任意处 = 取消，留在聊天页。
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(AccountSessionLanguage.text("回到账户管理页？", "Return to account list?"))
+            .setMessage(AccountSessionLanguage.text("再按一次返回键确认返回，点弹窗外任意处取消。", "Press back again to confirm, or tap outside to stay."))
+            .setCancelable(true)
+            .setOnCancelListener { exitConfirmDialog = null }
+            .show()
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                dialog.dismiss()
+                exitConfirmDialog = null
+                returnToAccountList()
+                true
+            } else {
+                false
+            }
+        }
+        exitConfirmDialog = dialog
+    }
+
     private fun returnToAccountList() {
         val spec = currentSpec
         closingFromManager = true
+        exitConfirmDialog?.dismiss()
+        exitConfirmDialog = null
         releaseSessionViews(keepPage = true)
         clearAndroidProxyOverride()
         if (spec != null) {
