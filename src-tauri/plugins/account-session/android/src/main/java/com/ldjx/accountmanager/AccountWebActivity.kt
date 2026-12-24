@@ -2305,6 +2305,20 @@ class AccountWebActivity : AppCompatActivity() {
             .setCancelable(true)
             .setOnCancelListener { exitConfirmDialog = null }
             .show()
+        // 注意：Android 13+ 上返回键不再走按键事件，而是走弹窗自己的返回分发器，
+        // 系统默认行为是直接取消弹窗（这就是 v0.9.17 第二次按返回只关弹窗的 bug）。
+        // 必须在这里拦截：有回调接管时，默认的取消行为不会执行。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            dialog.onBackPressedDispatcher.addCallback(object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    remove()
+                    dialog.dismiss()
+                    exitConfirmDialog = null
+                    returnToAccountList()
+                }
+            })
+        }
+        // Android 13 以下返回键走按键事件，用 OnKeyListener 拦截。
         dialog.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
                 dialog.dismiss()
