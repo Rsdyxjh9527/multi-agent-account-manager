@@ -3408,6 +3408,24 @@ impl SessionManager {
       });
     }
 
+    {
+      // 代理池订阅自动刷新：启动后约 45 秒首查，之后每小时查一次；
+      // 只有订阅满 24 小时未更新的池子才会真正拉取（节点会过期失效）。
+      let mgr_sub = Arc::clone(self);
+      let app_sub = app.clone();
+      tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(tokio::time::Duration::from_secs(45)).await;
+        mgr_sub.refresh_stale_proxy_subscriptions(&app_sub).await;
+        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+          interval.tick().await;
+          mgr_sub.refresh_stale_proxy_subscriptions(&app_sub).await;
+        }
+      });
+    }
+
     #[cfg(desktop)]
     {
       let mgr_cache = Arc::clone(self);

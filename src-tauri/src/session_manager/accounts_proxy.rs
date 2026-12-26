@@ -1021,6 +1021,135 @@ impl SessionManager {
     crate::singbox_sidecar::fetch_subscription_nodes(source).await
   }
 
+  /// 与前端一致的节点过滤关键词解析：按 |、逗号、中文逗号、空白分隔，
+  /// 关键词转小写，节点名（小写）包含任一关键词即匹配。
+  fn subscription_filter_terms(filter: Option<&str>) -> Vec<String> {
+    filter
+      .unwrap_or("")
+      .split(|c: char| c == '|' || c == ',' || c == '，' || c.is_whitespace())
+      .map(|s| s.trim().to_lowercase())
+      .filter(|s| !s.is_empty())
+      .collect()
+  }
+
+  /// 代理池订阅自动刷新：找出订阅已过期（从未更新或距上次更新 ≥24 小时）
+  /// 的池子逐个刷新。只要池子有订阅链接就自动刷，不需要用户操作。
+  pub(crate) async fn refresh_stale_proxy_subscriptions(self: &Arc<Self>, app: &AppHandle) {
+    // 防重入：上一轮还没刷完时直接跳过本轮
+    static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_refresh_guard) = REFRESH_LOCK.try_lock() else {
+      return;
+    };
+
+    const STALE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+    let now = now_ms();
+    let targets: Vec<(String, String, String)> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .proxy_pools
+        .iter()
+        .filter_map(|pool| {
+          let url = pool
+            .subscription_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+          let stale = match pool.subscription_updated_at_ms {
+            None => true,
+            Some(ts) => now.saturating_sub(ts) >= STALE_AFTER_MS,
+          };
+          stale.then(|| (pool.id.clone(), pool.name.clone(), url.to_string()))
+        })
+        .collect()
+    };
+    for (pool_id, pool_name, url) in targets {
+      self
+        .refresh_one_proxy_subscription(app, &pool_id, &pool_name, &url)
+        .await;
+    }
+  }
+
+  async fn refresh_one_proxy_subscription(
+    &self,
+    app: &AppHandle,
+    pool_id: &str,
+    pool_name: &str,
+    url: &str,
+  ) {
+    // 拉取时不持有 store 锁，避免阻塞其他操作
+    let fetched = match crate::singbox_sidecar::fetch_subscription_nodes(url).await {
+      Ok(nodes) if !nodes.is_empty() => nodes,
+      Ok(_) => {
+        eprintln!(
+          "[proxy-subscription] 池子「{pool_name}」自动刷新拉到空节点列表，保留旧节点，下次检查重试"
+        );
+        return;
+      }
+      Err(err) => {
+        eprintln!(
+          "[proxy-subscription] 池子「{pool_name}」自动刷新失败，保留旧节点，下次检查重试：{err}"
+        );
+        return;
+      }
+    };
+
+    let (total, enabled_count) = {
+      let mut locked = self.inner.lock().await;
+      let Some(pool) = locked.store.proxy_pools.iter_mut().find(|p| p.id == pool_id) else {
+        return; // 拉取期间池子已被删除
+      };
+      // 拉取期间订阅链接被改过就丢弃这次结果，等下轮按新链接刷
+      let current_url = pool.subscription_url.as_deref().map(str::trim).unwrap_or("");
+      if current_url != url {
+        return;
+      }
+      let old_enabled: HashMap<String, bool> = pool
+        .subscription_nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.enabled))
+        .collect();
+      let filter_terms = Self::subscription_filter_terms(pool.node_filter.as_deref());
+      // 新列表整体替换旧列表（旧有新无的节点即已过期失效，直接消失）；
+      // enabled 按稳定 id 继承用户原来的勾选，新出现的节点按过滤器决定
+      // 是否启用（无过滤器时默认启用），避免把用户排除掉的节点又启用回来。
+      let merged: Vec<SubscriptionNode> = fetched
+        .into_iter()
+        .map(|mut node| {
+          node.enabled = match old_enabled.get(&node.id) {
+            Some(enabled) => *enabled,
+            None => {
+              filter_terms.is_empty()
+                || filter_terms
+                  .iter()
+                  .any(|term| node.name.to_lowercase().contains(term.as_str()))
+            }
+          };
+          node
+        })
+        .collect();
+      let total = merged.len();
+      let enabled_count = merged.iter().filter(|n| n.enabled).count();
+      pool.subscription_nodes = merged;
+      let now = now_ms();
+      pool.subscription_updated_at_ms = Some(now);
+      pool.updated_at_ms = now;
+      if let Err(err) = locked.persist_metadata() {
+        eprintln!("[proxy-subscription] 池子「{pool_name}」自动刷新后保存失败：{err}");
+      }
+      self.mark_store_dirty();
+      (total, enabled_count)
+    };
+
+    eprintln!(
+      "[proxy-subscription] 池子「{pool_name}」订阅已自动刷新：共 {total} 个节点，启用 {enabled_count} 个"
+    );
+    if let Err(err) = self.sync_singbox_runtime(app).await {
+      eprintln!("[proxy-subscription] 池子「{pool_name}」刷新后同步代理运行时失败：{err}");
+    }
+    self.emit_current_snapshot(app).await;
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn save_proxy_pool(
     &self,
