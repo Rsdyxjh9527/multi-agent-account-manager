@@ -1375,6 +1375,20 @@ class AccountWebActivity : AppCompatActivity() {
         ).toInt()
     }
 
+    // 从当前主题解析颜色（浅色/深色弹窗都可读），解析不到用兜底色。
+    private fun resolveThemeColor(attr: Int, fallback: Int): Int {
+        val tv = TypedValue()
+        return if (theme.resolveAttribute(attr, tv, true)) {
+            if (tv.resourceId != 0) {
+                runCatching { ContextCompat.getColor(this, tv.resourceId) }.getOrDefault(fallback)
+            } else {
+                tv.data
+            }
+        } else {
+            fallback
+        }
+    }
+
     private fun isDarkUi(): Boolean {
         val prefs = applicationContext.getSharedPreferences("maam_ui_prefs", Context.MODE_PRIVATE)
         return if (prefs.contains("effective_dark")) {
@@ -1945,8 +1959,6 @@ class AccountWebActivity : AppCompatActivity() {
         val entries = AccountSessionCoordinator.recentAccounts()
         val current = currentSpec
         val currentSuffix = AccountSessionLanguage.text("（当前）", " (current)")
-        // 第一项固定为刷新当前页（⟳ 前缀与账号项区分），其后是最近账号。
-        val refreshLabel = AccountSessionLanguage.text("⟳ 刷新当前页", "⟳ Refresh current page")
         val accountLabels = entries.map { entry ->
             val name = displayAlias(entry.alias, entry.providerId, entry.uuid)
             if (current != null && entry.providerId == current.providerId &&
@@ -1959,23 +1971,57 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val labels = if (accountLabels.isEmpty()) {
             listOf(
-                refreshLabel,
                 AccountSessionLanguage.text(
                     "还没有可切换的账号，先从账号列表打开一个账号。",
                     "No recent accounts yet. Open one from the account list first.",
                 ),
             )
         } else {
-            listOf(refreshLabel) + accountLabels
+            accountLabels
         }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(AccountSessionLanguage.text("切换账号", "Switch account"))
+        // 标题行：左边「切换账号」，右边「⟳ 刷新」按钮（刷新不再占列表项）。
+        // AlertDialog 默认标题放不了按钮，用自定义标题视图。
+        var dialogRef: AlertDialog? = null
+        val titleView = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(24), dp(18), dp(12), dp(6))
+            addView(
+                TextView(this@AccountWebActivity).apply {
+                    text = AccountSessionLanguage.text("切换账号", "Switch account")
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                    setTextColor(resolveThemeColor(android.R.attr.textColorPrimary, Color.BLACK))
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            addView(
+                Button(this@AccountWebActivity).apply {
+                    text = AccountSessionLanguage.text("⟳ 刷新", "⟳ Refresh")
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    isAllCaps = false
+                    minWidth = dp(76)
+                    minHeight = dp(44)
+                    setPadding(dp(14), 0, dp(14), 0)
+                    setTextColor(resolveThemeColor(android.R.attr.colorAccent, Color.rgb(0, 137, 123)))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(22).toFloat()
+                        setColor(Color.argb(28, 128, 128, 128))
+                    }
+                    setOnClickListener {
+                        dialogRef?.dismiss()
+                        refreshCurrentPage()
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        dialogRef = AlertDialog.Builder(this)
+            .setCustomTitle(titleView)
             .setItems(labels) { _, which ->
-                if (which == 0) {
-                    refreshCurrentPage()
-                    return@setItems
-                }
-                val entry = entries.getOrNull(which - 1) ?: return@setItems
+                val entry = entries.getOrNull(which) ?: return@setItems
                 if (current != null && entry.providerId == current.providerId &&
                     entry.uuid == current.uuid
                 ) {
