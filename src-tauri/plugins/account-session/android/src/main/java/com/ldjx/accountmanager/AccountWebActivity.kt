@@ -22,6 +22,7 @@ import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.DownloadListener
@@ -91,6 +92,8 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var downloadOpenBtn: Button
     private lateinit var downloadDirBtn: Button
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var rootLayout: FrameLayout
+    private lateinit var switchBall: TextView
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     // 防手滑误触返回：第一次按返回只弹无按钮提示框，弹窗期间再按一次返回才回账户列表。
@@ -1385,6 +1388,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         val root = FrameLayout(this).apply {
             setBackgroundColor(rootBg)
+            rootLayout = this
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1635,10 +1639,36 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        // 悬浮球：聊天页内切换最近账号。只在聊天页内悬浮，不用系统悬浮窗权限。
+        // 层级在网页/下载横幅之上、全屏容器之下——全屏视频时被全屏层盖住，
+        // 登录弹窗显示时手动隐藏（见 popup onPageCommitVisible / destroyPopupWebView）。
+        switchBall = TextView(this).apply {
+            text = "⇄"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            elevation = dp(6).toFloat()
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#B31F2937"))
+                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.START)
+            contentDescription = AccountSessionLanguage.text("切换账号", "Switch account")
+        }
+        setupSwitchBallTouch()
+
         root.addView(column)
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
+        root.addView(switchBall)
         root.addView(fullscreenContainer)
+        // 首次布局后把悬浮球放到保存的位置（或默认右侧中部偏下），
+        // 之后每次尺寸变化（旋转/键盘）都把位置钳回可见范围。
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            clampSwitchBallPosition()
+        }
+        root.post { restoreSwitchBallPosition() }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sysBars = insets.getInsets(
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
@@ -1671,11 +1701,183 @@ class AccountWebActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(root)
     }
 
+    private fun switchBallPrefs() =
+        getSharedPreferences("maam_switch_ball_prefs", Context.MODE_PRIVATE)
+
+    private fun moveSwitchBall(x: Int, y: Int) {
+        val lp = switchBall.layoutParams as FrameLayout.LayoutParams
+        if (lp.leftMargin == x && lp.topMargin == y) return
+        lp.leftMargin = x
+        lp.topMargin = y
+        switchBall.layoutParams = lp
+    }
+
+    private fun restoreSwitchBallPosition() {
+        if (!::rootLayout.isInitialized || rootLayout.width == 0 || rootLayout.height == 0) {
+            rootLayout.post { restoreSwitchBallPosition() }
+            return
+        }
+        val prefs = switchBallPrefs()
+        val size = dp(48)
+        val x = if (prefs.contains("x")) {
+            prefs.getInt("x", 0)
+        } else {
+            rootLayout.width - size - dp(8)
+        }
+        val y = if (prefs.contains("y")) {
+            prefs.getInt("y", 0)
+        } else {
+            (rootLayout.height * 0.62f).toInt()
+        }
+        moveSwitchBall(
+            x.coerceIn(0, maxOf(0, rootLayout.width - size)),
+            y.coerceIn(0, maxOf(0, rootLayout.height - size)),
+        )
+    }
+
+    private fun clampSwitchBallPosition() {
+        if (!::switchBall.isInitialized || !::rootLayout.isInitialized) return
+        if (rootLayout.width == 0 || rootLayout.height == 0) return
+        val lp = switchBall.layoutParams as? FrameLayout.LayoutParams ?: return
+        val size = dp(48)
+        moveSwitchBall(
+            lp.leftMargin.coerceIn(0, maxOf(0, rootLayout.width - size)),
+            lp.topMargin.coerceIn(0, maxOf(0, rootLayout.height - size)),
+        )
+    }
+
+    private fun saveSwitchBallPosition() {
+        val lp = switchBall.layoutParams as FrameLayout.LayoutParams
+        switchBallPrefs().edit()
+            .putInt("x", lp.leftMargin)
+            .putInt("y", lp.topMargin)
+            .apply()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupSwitchBallTouch() {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startMarginX = 0
+        var startMarginY = 0
+        var dragged = false
+        switchBall.setOnTouchListener { _, event ->
+            val lp = switchBall.layoutParams as FrameLayout.LayoutParams
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startMarginX = lp.leftMargin
+                    startMarginY = lp.topMargin
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!dragged && (kotlin.math.abs(dx) > dp(8) || kotlin.math.abs(dy) > dp(8))) {
+                        dragged = true
+                    }
+                    if (dragged) {
+                        val size = dp(48)
+                        moveSwitchBall(
+                            (startMarginX + dx.toInt())
+                                .coerceIn(0, maxOf(0, rootLayout.width - size)),
+                            (startMarginY + dy.toInt())
+                                .coerceIn(0, maxOf(0, rootLayout.height - size)),
+                        )
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (!dragged && event.actionMasked == MotionEvent.ACTION_UP) {
+                        showAccountSwitchDialog()
+                    } else if (dragged) {
+                        // 松手吸附到左右边缘。
+                        val size = dp(48)
+                        val centerX = lp.leftMargin + size / 2
+                        val snappedX = if (centerX < rootLayout.width / 2) {
+                            dp(8)
+                        } else {
+                            maxOf(dp(8), rootLayout.width - size - dp(8))
+                        }
+                        switchBall.animate()
+                            .translationX((snappedX - lp.leftMargin).toFloat())
+                            .setDuration(150)
+                            .withEndAction {
+                                switchBall.translationX = 0f
+                                moveSwitchBall(snappedX, lp.topMargin)
+                                saveSwitchBallPosition()
+                            }
+                            .start()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun displayAlias(alias: String, providerId: String, uuid: String): String {
+        val clean = alias.trim()
+        if (clean.isNotEmpty()) return clean
+        val shortUuid = uuid.trim().take(6)
+        return if (shortUuid.isNotEmpty()) "$providerId · $shortUuid" else providerId
+    }
+
+    private fun updateSwitchBallLabel(spec: AndroidAccountSessionSpec) {
+        if (!::switchBall.isInitialized) return
+        val alias = displayAlias(spec.alias, spec.providerId, spec.uuid)
+        switchBall.text = alias.firstOrNull()?.toString() ?: "⇄"
+    }
+
+    private fun showAccountSwitchDialog() {
+        if (isFinishing || isDestroyed) return
+        val entries = AccountSessionCoordinator.recentAccounts()
+        val current = currentSpec
+        val currentSuffix = AccountSessionLanguage.text("（当前）", " (current)")
+        val labels = entries.map { entry ->
+            val name = displayAlias(entry.alias, entry.providerId, entry.uuid)
+            if (current != null && entry.providerId == current.providerId &&
+                entry.uuid == current.uuid
+            ) {
+                name + currentSuffix
+            } else {
+                name
+            }
+        }.toTypedArray()
+        val builder = AlertDialog.Builder(this)
+            .setTitle(AccountSessionLanguage.text("切换账号", "Switch account"))
+        if (labels.isEmpty()) {
+            builder.setMessage(
+                AccountSessionLanguage.text(
+                    "还没有可切换的账号，先从账号列表打开一个账号。",
+                    "No recent accounts yet. Open one from the account list first.",
+                ),
+            )
+            builder.setPositiveButton(AccountSessionLanguage.text("知道了", "OK"), null)
+        } else {
+            builder.setItems(labels) { _, which ->
+                val entry = entries.getOrNull(which) ?: return@setItems
+                if (current != null && entry.providerId == current.providerId &&
+                    entry.uuid == current.uuid
+                ) {
+                    return@setItems
+                }
+                AccountSessionCoordinator.emitSwitchAccountRequested(entry.providerId, entry.uuid)
+            }
+        }
+        builder.show()
+    }
+
     private fun supportsMultiProfile(): Boolean =
         WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
-    private fun supportsPageParking(): Boolean =
-        supportsMultiProfile() && Build.VERSION.SDK_INT < 35
+    // 页面停放只要求多 Profile 隔离（每账号独立 Cookie/存储）。
+    // 原先安卓 15+ 禁用、配代理账号不保留的限制已放开：无内置代理的
+    // 账号停放时保持联网实时收消息，配内置代理的账号暂停停放防串 IP；
+    // 恢复时先切代理覆盖再 onResume。
+    private fun supportsPageParking(): Boolean = supportsMultiProfile()
 
     private fun buildVaultUrls(spec: AndroidAccountSessionSpec): List<String> {
         val urls = ArrayList<String>(1 + spec.allowedHosts.size)
@@ -1700,10 +1902,13 @@ class AccountWebActivity : AppCompatActivity() {
     fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
         val hasMultiProfile = supportsMultiProfile()
         val canPark = supportsPageParking()
+        // 先取目标账号的停放页、再停放当前页：轮换 3 个账号时，
+        // 若先停放当前页，停放区满员会把正要切过去的那页 LRU 淘汰掉。
+        val cached = if (canPark) RecentAccountPages.take(this, spec) else null
         releaseSessionViews(keepPage = canPark)
-        if (!spec.proxyUrl.isNullOrBlank()) RecentAccountPages.discardAll()
 
         currentSpec = spec
+        updateSwitchBallLabel(spec)
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
         isConnectorOAuthMain = false
@@ -1715,7 +1920,6 @@ class AccountWebActivity : AppCompatActivity() {
         headerTitleView.text = AccountSessionLanguage.text("正在核验会话…", "Verifying session…")
         loadingView.visibility = View.VISIBLE
 
-        val cached = if (canPark) RecentAccountPages.take(this, spec) else null
         var wv: WebView? = cached
         try {
             val created = wv ?: if (canPark) {
@@ -1791,6 +1995,19 @@ class AccountWebActivity : AppCompatActivity() {
                     view: WebView,
                     request: WebResourceRequest,
                 ): Boolean {
+                    if (!ownsMainView(view, spec)) {
+                        // 后台保持联网的停放页：只放行 allowedHosts 内的
+                        // 主框架导航（SPA/登录态刷新），其余一律拦截——
+                        // 不处理 OAuth 回调、不开外部浏览器、不触发下载、
+                        // 不 emit 事件，避免干扰当前账号。
+                        if (!request.isForMainFrame) return false
+                        val bgScheme = request.url?.scheme?.lowercase() ?: ""
+                        if (bgScheme !in setOf("http", "https", "about")) return true
+                        return !AccountSessionCoordinator.hostMatchesAllowed(
+                            request.url,
+                            spec.allowedHosts,
+                        )
+                    }
                     if (tryHandleOAuthCallbackUri(spec, request.url)) {
                         return true
                     }
@@ -1801,7 +2018,6 @@ class AccountWebActivity : AppCompatActivity() {
                     if (!request.isForMainFrame) {
                         return false
                     }
-                    if (!ownsMainView(view, spec)) return true
                     return decideMainFrameOverride(view, spec, request, isPopup = false)
                 }
 
@@ -1863,6 +2079,10 @@ class AccountWebActivity : AppCompatActivity() {
                             ),
                         )
                         closeAndFinishFromManager(keepPage = false)
+                    } else {
+                        // 后台停放页的渲染进程被回收：从停放区移除，
+                        // 下次切过去重新加载，不要恢复出一张死页面。
+                        RecentAccountPages.discardParkedView(view)
                     }
                     return true
                 }
@@ -1883,10 +2103,16 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 override fun onPermissionRequest(request: PermissionRequest) {
+                    // 后台停放页不能弹权限请求、不能覆盖当前会话的待处理请求。
+                    if (currentSpec !== spec) {
+                        runCatching { request.deny() }
+                        return
+                    }
                     uiHandler.post { handleWebPermissionRequest(request) }
                 }
 
                 override fun onPermissionRequestCanceled(request: PermissionRequest) {
+                    if (currentSpec !== spec) return
                     if (pendingWebPermissionRequest === request) {
                         pendingWebPermissionRequest = null
                         pendingWebPermissionAllowedResources = null
@@ -1894,6 +2120,11 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                    // 后台停放页不能劫持全屏容器。
+                    if (currentSpec !== spec) {
+                        runCatching { callback?.onCustomViewHidden() }
+                        return
+                    }
                     if (view == null) {
                         callback?.onCustomViewHidden()
                         return
@@ -1913,6 +2144,8 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 override fun onHideCustomView() {
+                    // 后台停放页不能关掉当前页的全屏。
+                    if (currentSpec !== spec) return
                     hideFullscreenCustomView()
                 }
 
@@ -1988,6 +2221,8 @@ class AccountWebActivity : AppCompatActivity() {
                     }
                 }
             }
+            // 绑定成功后记入最近账号（悬浮球切换列表），LRU 最多 3 个。
+            AccountSessionCoordinator.recordRecentAccount(spec)
         } catch (t: Throwable) {
             mainWebView = null
             mainWebContainer.removeAllViews()
@@ -2159,6 +2394,8 @@ class AccountWebActivity : AppCompatActivity() {
                 val host = uri.host ?: ""
                 popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
+                // 登录弹窗期间藏起悬浮球，避免挡操作。
+                if (::switchBall.isInitialized) switchBall.visibility = View.GONE
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
                 view.isFocusableInTouchMode = true
@@ -2452,6 +2689,7 @@ class AccountWebActivity : AppCompatActivity() {
         popupInputEnabled = false
         isConnectorOAuthPopup = false
         popupOverlayRoot.visibility = View.GONE
+        if (::switchBall.isInitialized) switchBall.visibility = View.VISIBLE
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
         popup?.setDownloadListener(null)
@@ -2463,7 +2701,9 @@ class AccountWebActivity : AppCompatActivity() {
         val spec = currentSpec
         val view = mainWebView
         snapshotLegacyVaultIfNeeded(spec, view?.url)
-        val retain = keepPage && supportsPageParking() && spec?.proxyUrl.isNullOrBlank() && mainInputEnabled &&
+        // 配代理的账号也停放：停放页保持暂停不联网，不会串到别的账号的代理；
+        // 恢复时 bindSessionSpec 先切代理覆盖、再 onResume。
+        val retain = keepPage && supportsPageParking() && mainInputEnabled &&
             popupWebView == null && committedAuthority != null &&
             view?.url?.let(Uri::parse)?.encodedAuthority == committedAuthority
         activeSessionGeneration.incrementAndGet()
@@ -2484,12 +2724,19 @@ class AccountWebActivity : AppCompatActivity() {
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
         view.removeJavascriptInterface("__diehaoDesktop")
         if (retain && spec != null) {
-            runCatching { view.stopLoading() }
             view.visibility = View.INVISIBLE
             view.clearFocus()
             view.setOnTouchListener(null)
             view.setOnLongClickListener(null)
-            view.webChromeClient = null
+            if (!spec.proxyUrl.isNullOrBlank()) {
+                // 内置代理账号暂停停放（见 RecentAccountPages.park）。
+                runCatching { view.stopLoading() }
+                view.webChromeClient = null
+            }
+            // 无内置代理账号保持联网停放：不 stopLoading、不清
+            // webChromeClient，页面在后台继续收消息；下载监听与 JS 桥
+            // 已在上面移除（桥用的是 currentSpec，后台页不能冒充当前账号），
+            // 恢复时 configureAccountWebView 会重新绑定。
             RecentAccountPages.park(view, spec)
         } else {
             runCatching { view.stopLoading() }

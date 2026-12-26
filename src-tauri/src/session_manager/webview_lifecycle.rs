@@ -4628,6 +4628,19 @@ impl SessionManager {
             .await;
         });
       }
+      MobileSessionEvent::SwitchAccountRequested { provider_id, uuid } => {
+        // 悬浮球切换：与前端 callCommand("switch_account") 走同一条路径。
+        // spawn 执行避免阻塞事件处理；成功后 emit snapshot 补齐前端状态同步
+        // （callCommand 路径靠返回值 acceptSnapshot，事件路径没有返回值）。
+        let mgr = Arc::clone(self);
+        let app_switch = app.clone();
+        tauri::async_runtime::spawn(async move {
+          match mgr.switch_account(&app_switch, &provider_id, &uuid).await {
+            Ok(snap) => mgr.emit_snapshot(&app_switch, &snap),
+            Err(err) => eprintln!("[switch-ball] switch_account failed: {err}"),
+          }
+        });
+      }
     }
   }
 

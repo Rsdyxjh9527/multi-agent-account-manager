@@ -28,6 +28,13 @@ object AccountSessionCoordinator {
     private val lock = Any()
     private val localViewBump = AtomicLong(1_000_000L)
 
+    // 最近打开过的账号（悬浮球切换用），最多 3 个，与页面停放上限一致
+    // （当前页 + 后台停放 2 页）。进程内内存即可，不持久化。
+    data class RecentAccount(val providerId: String, val uuid: String, val alias: String)
+
+    private const val MAX_RECENT_ACCOUNTS = 3
+    private val recentAccounts = mutableListOf<RecentAccount>()
+
     private const val OAUTH_PREFS_NAME = "maam_oauth_prefs"
     private const val OAUTH_PENDING_URL_KEY = "pending_oauth_callback_url"
     private const val OAUTH_PENDING_TS_KEY = "pending_oauth_callback_ts"
@@ -142,6 +149,32 @@ object AccountSessionCoordinator {
     fun currentActiveSpec(): AndroidAccountSessionSpec? {
         synchronized(lock) {
             return activeSpec
+        }
+    }
+
+    fun recordRecentAccount(spec: AndroidAccountSessionSpec) {
+        synchronized(lock) {
+            recentAccounts.removeAll { it.providerId == spec.providerId && it.uuid == spec.uuid }
+            recentAccounts.add(0, RecentAccount(spec.providerId, spec.uuid, spec.alias))
+            while (recentAccounts.size > MAX_RECENT_ACCOUNTS) {
+                recentAccounts.removeAt(recentAccounts.lastIndex)
+            }
+        }
+    }
+
+    fun updateRecentAccountAlias(providerId: String, uuid: String, alias: String) {
+        if (alias.isBlank()) return
+        synchronized(lock) {
+            val idx = recentAccounts.indexOfFirst { it.providerId == providerId && it.uuid == uuid }
+            if (idx >= 0) {
+                recentAccounts[idx] = recentAccounts[idx].copy(alias = alias)
+            }
+        }
+    }
+
+    fun recentAccounts(): List<RecentAccount> {
+        synchronized(lock) {
+            return recentAccounts.toList()
         }
     }
 
@@ -271,6 +304,13 @@ object AccountSessionCoordinator {
             if (identity.isNotEmpty() && activeSpec?.autoAlias == true) {
                 activeSpec = activeSpec?.copy(autoAlias = false, alias = identity)
                 committedSpec = committedSpec?.copy(autoAlias = false, alias = identity)
+                // 悬浮球列表里的别名同步成识别到的真实身份。
+                val idx = recentAccounts.indexOfFirst {
+                    it.providerId == spec.providerId && it.uuid == spec.uuid
+                }
+                if (idx >= 0) {
+                    recentAccounts[idx] = recentAccounts[idx].copy(alias = identity)
+                }
             }
             eventChannel
         } ?: return
@@ -451,6 +491,19 @@ object AccountSessionCoordinator {
             put("kind", "bypassNetworkChanged")
             put("networkHandle", networkHandle)
             put("vpnActive", vpnActive)
+        }
+        safeSend(ch, obj)
+    }
+
+    // 悬浮球点选账号后请求切换。这是用户主动发起的动作，不加
+    // isCurrent(switchSeq, viewInstanceId) 守卫——目标账号与当前 seq 无关，
+    // Rust 侧 switch_account 会校验账号存在并生成新的 switchSeq。
+    fun emitSwitchAccountRequested(providerId: String, uuid: String) {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        val obj = JSObject().apply {
+            put("kind", "switchAccountRequested")
+            put("providerId", providerId)
+            put("uuid", uuid)
         }
         safeSend(ch, obj)
     }

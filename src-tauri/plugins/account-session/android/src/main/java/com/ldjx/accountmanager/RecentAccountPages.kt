@@ -8,9 +8,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
-import android.os.SystemClock
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -19,23 +16,24 @@ import android.webkit.WebViewClient
 import androidx.webkit.WebViewCompat
 
 internal object RecentAccountPages : ComponentCallbacks2 {
-    private const val MAX_ACCOUNT_PAGES = 1
-    private const val IDLE_TIMEOUT_MS = 45_000L
-    private data class Entry(val view: WebView, val expiresAt: Long)
+    // 后台停放的页面上限：当前页 1 个 + 停放 2 个 = 最多 3 个账号页面存活，
+    // 超出时按 LRU 淘汰最久没用的。进程存活期间不过期，靠上限与内存回调回收。
+    private const val MAX_ACCOUNT_PAGES = 2
 
-    private val pages = linkedMapOf<Pair<String, String>, Entry>()
-    private val handler = Handler(Looper.getMainLooper())
-    private val expire = Runnable { trim(MAX_ACCOUNT_PAGES) }
+    // linkedMap 插入顺序即 LRU 顺序：park 时先 remove 再 put 把条目挪到队尾，
+    // trim 从队首（最久没用）开始淘汰。
+    private val pages = linkedMapOf<Pair<String, String>, WebView>()
     private var memoryManager: ActivityManager? = null
 
     private val parkedClient = object : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
             request.isForMainFrame
 
-        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) = discardView(view)
+        override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) =
+            discardParkedView(view)
 
         override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-            discardView(view)
+            discardParkedView(view)
             return true
         }
     }
@@ -62,10 +60,7 @@ internal object RecentAccountPages : ComponentCallbacks2 {
             trim(0)
             return null
         }
-        trim(MAX_ACCOUNT_PAGES)
-        val view = pages.remove(spec.providerId to spec.uuid)?.view
-        trim(MAX_ACCOUNT_PAGES - 1)
-        if (view == null) return null
+        val view = pages.remove(spec.providerId to spec.uuid) ?: return null
         if (spec.isColdStart || !isReusable(view, spec)) {
             runCatching { view.destroy() }
             return null
@@ -89,41 +84,53 @@ internal object RecentAccountPages : ComponentCallbacks2 {
                 return
             }
         }
-        runCatching { view.stopLoading() }
-        view.webViewClient = parkedClient
-        runCatching { view.onPause() }
+        if (spec.proxyUrl.isNullOrBlank()) {
+            // 没配内置代理的账号（走外部代理/直连）：保持联网停放，
+            // 不暂停、不停加载、不换拦截客户端，页面 JS/WebSocket 在后台
+            // 继续跑、实时收消息。后台回调已在 AccountWebActivity 按
+            // 当前会话守卫，不会干扰当前账号。渲染优先级降为可回收，
+            // 恢复时 bindSessionSpec 会升回 IMPORTANT。
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, false)
+                }
+            }
+        } else {
+            // 配了内置代理的账号：暂停停放。代理覆盖是进程级的，
+            // 后台页面若继续联网，流量会走当前账号的代理（错 IP）。
+            // 暂停后只保留页面状态，切回来时先切代理覆盖、再 onResume。
+            runCatching { view.stopLoading() }
+            view.webViewClient = parkedClient
+            runCatching { view.onPause() }
+        }
         wrapper.baseContext = wrapper.applicationContext
         val key = spec.providerId to spec.uuid
-        pages.remove(key)?.view?.let { old -> runCatching { old.destroy() } }
-        pages[key] = Entry(view, SystemClock.elapsedRealtime() + IDLE_TIMEOUT_MS)
+        pages.remove(key)?.let { old -> runCatching { old.destroy() } }
+        pages[key] = view
         trim(MAX_ACCOUNT_PAGES)
     }
 
     fun discardProfile(uuid: String) {
         pages.keys.filter { it.second == uuid }.forEach {
-            pages.remove(it)?.view?.let { v -> runCatching { v.destroy() } }
+            pages.remove(it)?.let { v -> runCatching { v.destroy() } }
         }
     }
 
     fun discardAll() = trim(0)
 
-    private fun discardView(view: WebView) {
-        val key = pages.entries.firstOrNull { it.value.view === view }?.key ?: return
+    // 停放页渲染进程被系统回收时从停放区移除，避免恢复出一张死页面。
+    // 保持联网的停放页用的是真实 WebViewClient，由它回调到这里。
+    fun discardParkedView(view: WebView) {
+        val key = pages.entries.firstOrNull { it.value === view }?.key ?: return
         pages.remove(key)
         runCatching { view.destroy() }
     }
 
     private fun trim(limit: Int) {
-        handler.removeCallbacks(expire)
-        while (pages.isNotEmpty()) {
+        while (pages.size > limit) {
             val first = pages.entries.first()
-            val remaining = first.value.expiresAt - SystemClock.elapsedRealtime()
-            if (pages.size <= limit && remaining > 0) {
-                handler.postDelayed(expire, remaining)
-                return
-            }
             pages.remove(first.key)
-            runCatching { first.value.view.destroy() }
+            runCatching { first.value.destroy() }
         }
     }
 

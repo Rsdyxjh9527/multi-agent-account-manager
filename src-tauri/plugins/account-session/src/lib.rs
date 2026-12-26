@@ -130,6 +130,12 @@ pub enum MobileSessionEvent {
     #[serde(default)]
     vpn_active: bool,
   },
+  /// 聊天页悬浮球点选账号后请求切换（用户主动发起，无 switchSeq 守卫）。
+  #[serde(rename_all = "camelCase")]
+  SwitchAccountRequested {
+    provider_id: String,
+    uuid: String,
+  },
 }
 
 #[cfg(mobile)]
