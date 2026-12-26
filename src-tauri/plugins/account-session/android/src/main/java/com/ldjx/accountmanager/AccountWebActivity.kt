@@ -10,6 +10,7 @@ import android.content.MutableContextWrapper
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -43,6 +44,7 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -98,6 +100,10 @@ class AccountWebActivity : AppCompatActivity() {
     // translationX，不写进持久化位置，恢复时回到吸附位置。
     private var switchBallHidden = false
     private val switchBallIdleRunnable = Runnable { hideSwitchBallToEdge() }
+    // 悬浮球切换弹窗（打开时向 Rust 现拉全部账号，回推后原地刷新列表）。
+    private var switchDialog: AlertDialog? = null
+    private var switchListContainer: LinearLayout? = null
+    private var switchDialogRequestId: Long = 0L
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     // 防手滑误触返回：第一次按返回只弹无按钮提示框，弹窗期间再按一次返回才回账户列表。
@@ -1352,6 +1358,9 @@ class AccountWebActivity : AppCompatActivity() {
         cancelSwitchBallIdle()
         exitConfirmDialog?.dismiss()
         exitConfirmDialog = null
+        switchDialog?.dismiss()
+        switchDialog = null
+        switchListContainer = null
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
         releaseSessionViews()
@@ -1954,34 +1963,194 @@ class AccountWebActivity : AppCompatActivity() {
         }
     }
 
-    private fun showAccountSwitchDialog() {
-        if (isFinishing || isDestroyed) return
-        val entries = AccountSessionCoordinator.recentAccounts()
+    // 悬浮球弹窗的账号行数据：Rust 下发的全部 Muse 账号（abnormal 为
+    // 账号本身异常），运行中/停止中在渲染时按页面存活现算。
+    private data class SwitchRow(
+        val providerId: String,
+        val uuid: String,
+        val alias: String,
+        val abnormal: Boolean,
+        val isCurrent: Boolean,
+        val isAlive: Boolean,
+    )
+
+    private fun switchRows(): List<SwitchRow> {
         val current = currentSpec
-        val currentSuffix = AccountSessionLanguage.text("（当前）", " (current)")
-        val accountLabels = entries.map { entry ->
-            val name = displayAlias(entry.alias, entry.providerId, entry.uuid)
-            if (current != null && entry.providerId == current.providerId &&
-                entry.uuid == current.uuid
-            ) {
-                name + currentSuffix
-            } else {
-                name
+        val parked = RecentAccountPages.parkedKeys()
+        val authoritative = AccountSessionCoordinator.switchAccounts()
+        val base = if (authoritative.isNotEmpty()) {
+            authoritative
+        } else {
+            // Rust 清单还没回推（首次打开/通道异常）时先用最近账号兜底渲染，
+            // 回推到达后 onSwitchAccountsUpdated 会原地刷新成全部账号。
+            AccountSessionCoordinator.recentAccounts().map { recent ->
+                AccountSessionCoordinator.SwitchAccountEntry(
+                    providerId = recent.providerId,
+                    uuid = recent.uuid,
+                    alias = recent.alias,
+                    abnormal = false,
+                )
             }
         }
-        val labels = if (accountLabels.isEmpty()) {
-            listOf(
-                AccountSessionLanguage.text(
-                    "还没有可切换的账号，先从账号列表打开一个账号。",
-                    "No recent accounts yet. Open one from the account list first.",
+        val merged = base.toMutableList()
+        if (current != null && merged.none {
+                it.providerId == current.providerId && it.uuid == current.uuid
+            }
+        ) {
+            // 当前账号不在清单里（已被删除等）：仍显示并标异常，避免弹窗里
+            // 找不到自己正在用的账号。
+            merged.add(
+                0,
+                AccountSessionCoordinator.SwitchAccountEntry(
+                    providerId = current.providerId,
+                    uuid = current.uuid,
+                    alias = current.alias,
+                    abnormal = authoritative.isNotEmpty(),
                 ),
             )
-        } else {
-            accountLabels
-        }.toTypedArray()
-        // 标题行：左边「切换账号」，右边「⟳ 刷新」按钮（刷新不再占列表项）。
+        }
+        val recentOrder = AccountSessionCoordinator.recentAccounts()
+            .mapIndexed { index, recent -> (recent.providerId to recent.uuid) to index }
+            .toMap()
+        return merged
+            .map { entry ->
+                val isCurrent = current != null &&
+                    entry.providerId == current.providerId && entry.uuid == current.uuid
+                SwitchRow(
+                    providerId = entry.providerId,
+                    uuid = entry.uuid,
+                    alias = entry.alias,
+                    abnormal = entry.abnormal,
+                    isCurrent = isCurrent,
+                    isAlive = isCurrent || parked.contains(entry.providerId to entry.uuid),
+                )
+            }
+            .sortedWith(
+                compareBy<SwitchRow> { if (it.isCurrent) 0 else 1 }
+                    .thenBy { recentOrder[it.providerId to it.uuid] ?: Int.MAX_VALUE },
+            )
+    }
+
+    /** Rust 回推全部账号清单后，若弹窗还开着且是同一次请求，原地刷新列表。 */
+    fun onSwitchAccountsUpdated(requestId: Long) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val dialog = switchDialog ?: return@runOnUiThread
+            if (!dialog.isShowing || requestId != switchDialogRequestId) return@runOnUiThread
+            val container = switchListContainer ?: return@runOnUiThread
+            rebuildSwitchAccountRows(container)
+        }
+    }
+
+    private fun rebuildSwitchAccountRows(container: LinearLayout) {
+        container.removeAllViews()
+        val rows = switchRows()
+        if (rows.isEmpty()) {
+            container.addView(
+                TextView(this).apply {
+                    text = AccountSessionLanguage.text(
+                        "还没有 Muse 账号，先从账号列表添加一个账号。",
+                        "No Muse accounts yet. Add one from the account list first.",
+                    )
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                    setTextColor(
+                        resolveThemeColor(android.R.attr.textColorSecondary, Color.GRAY),
+                    )
+                    setPadding(dp(16), dp(18), dp(16), dp(18))
+                },
+            )
+            return
+        }
+        rows.forEach { row -> container.addView(buildSwitchAccountRow(row)) }
+    }
+
+    private fun buildSwitchAccountRow(row: SwitchRow): View {
+        val dark = isDarkUi()
+        // 状态判定：异常优先（红），其次页面存活=运行中（绿），否则停止中（灰）。
+        val (dotColor, statusText) = when {
+            row.abnormal -> Color.rgb(229, 57, 53) to
+                AccountSessionLanguage.text("异常", "Error")
+            row.isAlive -> Color.rgb(46, 160, 67) to
+                AccountSessionLanguage.text("运行中", "Running")
+            else -> Color.rgb(158, 158, 158) to
+                AccountSessionLanguage.text("停止中", "Stopped")
+        }
+        val accent = resolveThemeColor(android.R.attr.colorAccent, Color.rgb(0, 137, 123))
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(14).toFloat()
+                if (row.isCurrent) {
+                    setColor(Color.argb(if (dark) 46 else 30, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                    setStroke(dp(1), Color.argb(120, Color.red(accent), Color.green(accent), Color.blue(accent)))
+                } else {
+                    setColor(if (dark) Color.rgb(27, 36, 54) else Color.rgb(242, 244, 247))
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(16), dp(4), dp(16), dp(4)) }
+            // 状态圆点
+            addView(
+                View(this@AccountWebActivity).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(dotColor)
+                    }
+                },
+                LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                    marginEnd = dp(12)
+                },
+            )
+            // 账号别名（过长省略）
+            addView(
+                TextView(this@AccountWebActivity).apply {
+                    text = displayAlias(row.alias, row.providerId, row.uuid)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    if (row.isCurrent) setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(resolveThemeColor(android.R.attr.textColorPrimary, Color.BLACK))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            // 右侧状态文字（当前账号带「当前」标记）
+            addView(
+                TextView(this@AccountWebActivity).apply {
+                    text = if (row.isCurrent) {
+                        AccountSessionLanguage.text("当前 · ", "Current · ") + statusText
+                    } else {
+                        statusText
+                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setTextColor(dotColor)
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(12).toFloat()
+                        setColor(Color.argb(28, Color.red(dotColor), Color.green(dotColor), Color.blue(dotColor)))
+                    }
+                },
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { marginStart = dp(10) },
+            )
+            setOnClickListener {
+                switchDialog?.dismiss()
+                if (!row.isCurrent) {
+                    AccountSessionCoordinator.emitSwitchAccountRequested(row.providerId, row.uuid)
+                }
+            }
+        }
+    }
+
+    private fun showAccountSwitchDialog() {
+        if (isFinishing || isDestroyed) return
+        // 标题行：左边「切换账号」，右边「⟳ 刷新」按钮（刷新不占列表项）。
         // AlertDialog 默认标题放不了按钮，用自定义标题视图。
-        var dialogRef: AlertDialog? = null
         val titleView = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1990,6 +2159,7 @@ class AccountWebActivity : AppCompatActivity() {
                 TextView(this@AccountWebActivity).apply {
                     text = AccountSessionLanguage.text("切换账号", "Switch account")
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                    setTypeface(typeface, Typeface.BOLD)
                     setTextColor(resolveThemeColor(android.R.attr.textColorPrimary, Color.BLACK))
                 },
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
@@ -2008,7 +2178,7 @@ class AccountWebActivity : AppCompatActivity() {
                         setColor(Color.argb(28, 128, 128, 128))
                     }
                     setOnClickListener {
-                        dialogRef?.dismiss()
+                        switchDialog?.dismiss()
                         refreshCurrentPage()
                     }
                 },
@@ -2018,23 +2188,54 @@ class AccountWebActivity : AppCompatActivity() {
                 ),
             )
         }
-        dialogRef = AlertDialog.Builder(this)
-            .setCustomTitle(titleView)
-            .setItems(labels) { _, which ->
-                val entry = entries.getOrNull(which) ?: return@setItems
-                if (current != null && entry.providerId == current.providerId &&
-                    entry.uuid == current.uuid
-                ) {
-                    return@setItems
-                }
-                AccountSessionCoordinator.emitSwitchAccountRequested(entry.providerId, entry.uuid)
+        // 账号列表：可滚动、限高，账号再多也不撑满全屏。
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(10))
+        }
+        val maxListHeight = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+        val scrollView = object : ScrollView(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                super.onMeasure(
+                    widthMeasureSpec,
+                    MeasureSpec.makeMeasureSpec(maxListHeight, MeasureSpec.AT_MOST),
+                )
             }
+        }.apply {
+            isVerticalScrollBarEnabled = false
+            addView(
+                listContainer,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+        rebuildSwitchAccountRows(listContainer)
+        val dialog = AlertDialog.Builder(this)
+            .setCustomTitle(titleView)
+            .setView(scrollView)
             .setNegativeButton(AccountSessionLanguage.text("取消", "Cancel"), null)
             // 弹窗关闭后重置 idle 计时（点刷新/切账号/取消都走这里）。
-            .setOnDismissListener { scheduleSwitchBallIdle() }
+            .setOnDismissListener {
+                if (switchDialog === it) {
+                    switchDialog = null
+                    switchListContainer = null
+                }
+                scheduleSwitchBallIdle()
+            }
             .show()
+        switchDialog = dialog
+        switchListContainer = listContainer
+        // 弹窗宽度：大屏限宽、小屏留边。
+        dialog.window?.setLayout(
+            minOf(dp(420), (resources.displayMetrics.widthPixels * 0.92f).toInt()),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
         // 弹窗打开期间不要贴边隐藏，关弹窗时再重新计时。
         cancelSwitchBallIdle()
+        // 向 Rust 现拉全部 Muse 账号，回推后原地刷新列表。
+        switchDialogRequestId = AccountSessionCoordinator.emitAccountListRequested()
     }
 
     private fun supportsMultiProfile(): Boolean =

@@ -35,6 +35,19 @@ object AccountSessionCoordinator {
     private const val MAX_RECENT_ACCOUNTS = 3
     private val recentAccounts = mutableListOf<RecentAccount>()
 
+    // 悬浮球弹窗的全部 Muse 账号清单。弹窗打开时向 Rust 现拉
+    // （emitAccountListRequested），Rust 回推 updateSwitchAccounts 覆盖这里；
+    // 缓存只作下一次打开时的首帧渲染，避免弹窗先空白再跳变，状态在渲染时现算。
+    data class SwitchAccountEntry(
+        val providerId: String,
+        val uuid: String,
+        val alias: String,
+        val abnormal: Boolean,
+    )
+
+    private var switchAccounts: List<SwitchAccountEntry> = emptyList()
+    private var switchAccountsRequestId: Long = 0L
+
     private const val OAUTH_PREFS_NAME = "maam_oauth_prefs"
     private const val OAUTH_PENDING_URL_KEY = "pending_oauth_callback_url"
     private const val OAUTH_PENDING_TS_KEY = "pending_oauth_callback_ts"
@@ -178,6 +191,26 @@ object AccountSessionCoordinator {
         }
     }
 
+    fun switchAccounts(): List<SwitchAccountEntry> {
+        synchronized(lock) {
+            return switchAccounts
+        }
+    }
+
+    /**
+     * Rust 回推全部 Muse 账号清单。只接受最新一次请求的回推（requestId
+     * 对齐），过期的回推直接丢弃；接受后通知当前聊天页刷新已打开的弹窗。
+     */
+    fun updateSwitchAccounts(requestId: Long, entries: List<SwitchAccountEntry>) {
+        val targetActivity: AccountWebActivity?
+        synchronized(lock) {
+            if (requestId != switchAccountsRequestId) return
+            switchAccounts = entries
+            targetActivity = activityRef?.get()
+        }
+        targetActivity?.onSwitchAccountsUpdated(requestId)
+    }
+
     fun currentActivityIfMatching(switchSeq: Long): AccountWebActivity? {
         synchronized(lock) {
             val cur = activeSpec
@@ -310,6 +343,13 @@ object AccountSessionCoordinator {
                 }
                 if (idx >= 0) {
                     recentAccounts[idx] = recentAccounts[idx].copy(alias = identity)
+                }
+                switchAccounts = switchAccounts.map { entry ->
+                    if (entry.providerId == spec.providerId && entry.uuid == spec.uuid) {
+                        entry.copy(alias = identity)
+                    } else {
+                        entry
+                    }
                 }
             }
             eventChannel
@@ -506,5 +546,30 @@ object AccountSessionCoordinator {
             put("uuid", uuid)
         }
         safeSend(ch, obj)
+    }
+
+    /**
+     * 悬浮球弹窗打开时向 Rust 请求全部 Muse 账号清单（现拉现算，
+     * 账号增删/改名/登录状态变化后下一次打开即是最新）。返回本次
+     * requestId，Rust 回推时原样带回，弹窗据此判断是否刷新。
+     */
+    fun emitAccountListRequested(): Long {
+        val requestId: Long
+        val ch: Channel?
+        synchronized(lock) {
+            switchAccountsRequestId += 1
+            requestId = switchAccountsRequestId
+            ch = eventChannel
+        }
+        if (ch != null) {
+            safeSend(
+                ch,
+                JSObject().apply {
+                    put("kind", "accountListRequested")
+                    put("requestId", requestId)
+                },
+            )
+        }
+        return requestId
     }
 }

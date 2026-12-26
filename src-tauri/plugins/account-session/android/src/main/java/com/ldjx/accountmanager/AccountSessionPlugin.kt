@@ -149,6 +149,20 @@ class UpdateTitleArgs {
 }
 
 @InvokeArg
+class SwitchAccountEntryArg {
+    var providerId: String = ""
+    var uuid: String = ""
+    var alias: String = ""
+    var abnormal: Boolean = false
+}
+
+@InvokeArg
+class UpdateSwitchAccountsArgs {
+    var requestId: Long = 0L
+    var accounts: Array<SwitchAccountEntryArg> = emptyArray()
+}
+
+@InvokeArg
 class CloseSessionArgs {
     var switchSeq: Long = 0L
 }
@@ -696,6 +710,27 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(UpdateTitleArgs::class.java)
         activity.runOnUiThread {
             AccountSessionCoordinator.markCommittedAndReveal(args.switchSeq, args.title)
+            invoke.resolve(JSObject())
+        }
+    }
+
+    // Rust 回推全部 Muse 账号清单（悬浮球弹窗用）。requestId 与弹窗
+    // 打开时的请求对齐，过期回推由 Coordinator 丢弃。
+    @Command
+    fun updateSwitchAccounts(invoke: Invoke) {
+        val args = invoke.parseArgs(UpdateSwitchAccountsArgs::class.java)
+        activity.runOnUiThread {
+            AccountSessionCoordinator.updateSwitchAccounts(
+                args.requestId,
+                args.accounts.map { entry ->
+                    AccountSessionCoordinator.SwitchAccountEntry(
+                        providerId = entry.providerId,
+                        uuid = entry.uuid,
+                        alias = entry.alias,
+                        abnormal = entry.abnormal,
+                    )
+                },
+            )
             invoke.resolve(JSObject())
         }
     }

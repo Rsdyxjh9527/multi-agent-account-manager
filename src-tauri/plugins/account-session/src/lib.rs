@@ -136,6 +136,25 @@ pub enum MobileSessionEvent {
     provider_id: String,
     uuid: String,
   },
+  /// 悬浮球弹窗打开时请求全部 Muse 账号清单（现拉现算）。
+  /// Rust 读 store 后经 update_switch_accounts 回推，request_id 原样带回对齐。
+  #[serde(rename_all = "camelCase")]
+  AccountListRequested {
+    request_id: u64,
+  },
+}
+
+/// 悬浮球弹窗的一行账号（Rust 下发给原生侧渲染）。
+/// abnormal 只表示账号本身异常（登出/凭据过期/页面错误/待清理/冲突），
+/// 运行中/停止中由原生侧按页面是否存活现算。
+#[cfg(mobile)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchAccountEntryPayload {
+  pub provider_id: String,
+  pub uuid: String,
+  pub alias: String,
+  pub abnormal: bool,
 }
 
 #[cfg(mobile)]
@@ -250,6 +269,24 @@ pub async fn update_account_title(
     .run_mobile_plugin_async::<serde_json::Value>(
       "updateAccountTitle",
       serde_json::json!({ "switchSeq": switch_seq, "title": title }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+pub async fn update_switch_accounts(
+  app: &AppHandle,
+  request_id: u64,
+  accounts: Vec<SwitchAccountEntryPayload>,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "updateSwitchAccounts",
+      serde_json::json!({ "requestId": request_id, "accounts": accounts }),
     )
     .await
     .map(|_| ())

@@ -110,6 +110,9 @@ internal object RecentAccountPages : ComponentCallbacks2 {
         trim(MAX_ACCOUNT_PAGES)
     }
 
+    /** 当前停放页的账号键集合（悬浮球状态判定用，每次打开弹窗时现算）。 */
+    fun parkedKeys(): Set<Pair<String, String>> = pages.keys.toSet()
+
     fun discardProfile(uuid: String) {
         pages.keys.filter { it.second == uuid }.forEach {
             pages.remove(it)?.let { v -> runCatching { v.destroy() } }

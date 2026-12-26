@@ -4641,6 +4641,50 @@ impl SessionManager {
           }
         });
       }
+      MobileSessionEvent::AccountListRequested { request_id } => {
+        // 悬浮球弹窗打开时现拉全部 Muse 账号。abnormal 只判账号本身：
+        // 已登出、Cookie 凭据已过期、页面错误记录、待清理、UUID 冲突；
+        // 运行中/停止中由原生侧按页面是否存活现算。AuthState::Unknown
+        // （尚未核验）不算异常。
+        let entries = {
+          let locked = self.inner.lock().await;
+          let now = now_ms();
+          locked
+            .store
+            .accounts
+            .iter()
+            .filter(|acc| acc.provider_id.is_muse())
+            .map(|acc| {
+              let key = AccountKey {
+                provider_id: acc.provider_id.clone(),
+                uuid: acc.uuid.clone(),
+              };
+              let abnormal = acc.auth_state == AuthState::LoggedOut
+                || acc.cookie_expires_at_ms.is_some_and(|exp| exp <= now)
+                || locked.account_page_errors.contains_key(&key)
+                || locked.store.pending_cleanup.contains(&key)
+                || locked
+                  .conflicts
+                  .iter()
+                  .any(|c| c.uuid == acc.uuid && c.providers.contains(&acc.provider_id));
+              crate::platform::mobile::SwitchAccountEntryPayload {
+                provider_id: acc.provider_id.as_str().to_string(),
+                uuid: acc.uuid.clone(),
+                alias: acc.alias.clone(),
+                abnormal,
+              }
+            })
+            .collect::<Vec<_>>()
+        };
+        let app_list = app.clone();
+        tauri::async_runtime::spawn(async move {
+          if let Err(err) =
+            crate::platform::mobile::update_switch_accounts(&app_list, request_id, entries).await
+          {
+            eprintln!("[switch-ball] update_switch_accounts failed: {err}");
+          }
+        });
+      }
     }
   }
 
