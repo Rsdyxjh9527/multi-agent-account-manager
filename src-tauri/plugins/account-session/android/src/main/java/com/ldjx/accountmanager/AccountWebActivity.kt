@@ -161,6 +161,12 @@ class AccountWebActivity : AppCompatActivity() {
         callback.onReceiveValue(uris)
     }
 
+    // 后台保活前台服务的通知权限（Android 13+）；拒绝也不影响保活本身，
+    // 只是通知不可见。结果不需要处理。
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     private val mediaPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { _ ->
@@ -187,6 +193,10 @@ class AccountWebActivity : AppCompatActivity() {
 
     companion object {
         private var proxyOwner: java.lang.ref.WeakReference<AccountWebActivity>? = null
+
+        // 最近一次成功应用的进程级代理覆盖 URL；onResume 时据此判断是否需要
+        // 重新应用（URL 没变就不重复 setProxyOverride，避免无谓地扰动已有连接）。
+        private var lastAppliedProxyUrl: String? = null
 
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
@@ -1219,6 +1229,8 @@ class AccountWebActivity : AppCompatActivity() {
         runCatching { enableEdgeToEdge() }
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
+        // 聊天页存在期间启动后台保活前台服务（引用计数，onDestroy 时 release）。
+        KeepAliveService.acquire(this)
         buildNativeHierarchy()
         val dark = isDarkUi()
         WindowCompat.getInsetsController(window, window.decorView).apply {
@@ -1270,6 +1282,26 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         bindSessionSpec(resolvedSpec)
+        maybeRequestNotificationPermission()
+    }
+
+    /**
+     * Android 13+ 前台服务通知需要 POST_NOTIFICATIONS 运行时权限才可见
+     * （服务本身照样能跑）。只请求一次，用户拒绝后不再反复弹。
+     */
+    private fun maybeRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val prefs = getSharedPreferences("maam_keepalive_prefs", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("notification_permission_asked", false)) return
+        prefs.edit().putBoolean("notification_permission_asked", true).apply()
+        runCatching {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1280,7 +1312,14 @@ class AccountWebActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         val spec = currentSpec
-        if (spec != null && !spec.proxyUrl.isNullOrBlank() && proxyOwner?.get() !== this) {
+        // 回前台时确保进程级代理覆盖指向当前 spec 的代理：owner 不是自己
+        // （被别的页面接管/清除过）或 URL 变了（切账号、sing-box 换端口后
+        // spec 更新）才重新应用；URL 没变时不重复 setProxyOverride，
+        // 避免无谓扰动已有连接、更不能引起页面重载。
+        if (spec != null && !spec.proxyUrl.isNullOrBlank() &&
+            (proxyOwner?.get() !== this ||
+                lastAppliedProxyUrl != spec.proxyUrl.trim().trimEnd('/'))
+        ) {
             applyAndroidProxyIfNeeded(spec) {}
         }
         mainWebView?.onResume()
@@ -1291,8 +1330,8 @@ class AccountWebActivity : AppCompatActivity() {
     override fun onPause() {
         snapshotLegacyVaultIfNeeded(currentSpec, mainWebView?.url)
         stopIdentityProbeLoop()
-        mainWebView?.onPause()
-        popupWebView?.onPause()
+        // 不再暂停 WebView：配合 KeepAliveService 前台服务，切后台后聊天页
+        // 的 JS 定时器与连接保持运行，回来不用重新加载。
         super.onPause()
     }
 
@@ -1307,6 +1346,8 @@ class AccountWebActivity : AppCompatActivity() {
         downloadExecutor.shutdownNow()
         probeExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
+        // 与 onCreate 的 acquire 配对；引用计数归零才真正停保活服务。
+        KeepAliveService.release(this)
         if (!closingFromManager && isFinishing && spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
@@ -1990,6 +2031,7 @@ class AccountWebActivity : AppCompatActivity() {
             if (cleaned.isEmpty()) {
                 ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
                 proxyOwner = null
+                lastAppliedProxyUrl = null
             } else {
                 check(hasProxySupport && isSupportedAndroidProxyRule(cleaned))
                 val cfg = ProxyConfig.Builder()
@@ -2001,6 +2043,7 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("*.localhost")
                     .build()
                 proxyOwner = java.lang.ref.WeakReference(this)
+                lastAppliedProxyUrl = cleaned
                 ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
             }
         } catch (_: Throwable) {
@@ -2019,6 +2062,7 @@ class AccountWebActivity : AppCompatActivity() {
     private fun clearAndroidProxyOverride() {
         if (proxyOwner?.get() !== this) return
         proxyOwner = null
+        lastAppliedProxyUrl = null
         try {
             ProxyController.getInstance().clearProxyOverride({ it.run() }, {})
         } catch (_: Throwable) {
