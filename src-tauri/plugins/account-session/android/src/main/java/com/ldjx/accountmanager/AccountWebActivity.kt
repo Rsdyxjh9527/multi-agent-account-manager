@@ -94,6 +94,10 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var rootLayout: FrameLayout
     private lateinit var switchBall: TextView
+    // 悬浮球是否处于无操作贴边隐藏状态（只露约 1/3）；隐藏偏移走
+    // translationX，不写进持久化位置，恢复时回到吸附位置。
+    private var switchBallHidden = false
+    private val switchBallIdleRunnable = Runnable { hideSwitchBallToEdge() }
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     // 防手滑误触返回：第一次按返回只弹无按钮提示框，弹窗期间再按一次返回才回账户列表。
@@ -200,6 +204,11 @@ class AccountWebActivity : AppCompatActivity() {
         // 最近一次成功应用的进程级代理覆盖 URL；onResume 时据此判断是否需要
         // 重新应用（URL 没变就不重复 setProxyOverride，避免无谓地扰动已有连接）。
         private var lastAppliedProxyUrl: String? = null
+
+        // 悬浮球：直径、无操作贴边隐藏的延时与露出比例、隐藏时透明度。
+        private const val SWITCH_BALL_SIZE_DP = 40
+        private const val SWITCH_BALL_IDLE_HIDE_MS = 3_000L
+        private const val SWITCH_BALL_HIDDEN_ALPHA = 0.35f
 
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
@@ -1340,6 +1349,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         val spec = currentSpec
+        cancelSwitchBallIdle()
         exitConfirmDialog?.dismiss()
         exitConfirmDialog = null
         cancelDownloadBannerTimer()
@@ -1644,16 +1654,21 @@ class AccountWebActivity : AppCompatActivity() {
         // 登录弹窗显示时手动隐藏（见 popup onPageCommitVisible / destroyPopupWebView）。
         switchBall = TextView(this).apply {
             text = "⇄"
-            textSize = 18f
+            textSize = 15f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             elevation = dp(6).toFloat()
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#B31F2937"))
-                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
+                // 背景 alpha 约 0.55（原 #B3 约 0.70），描边同步调淡。
+                setColor(Color.parseColor("#8C1F2937"))
+                setStroke(dp(1), Color.parseColor("#4DFFFFFF"))
             }
-            layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.START)
+            layoutParams = FrameLayout.LayoutParams(
+                dp(SWITCH_BALL_SIZE_DP),
+                dp(SWITCH_BALL_SIZE_DP),
+                Gravity.TOP or Gravity.START,
+            )
             contentDescription = AccountSessionLanguage.text("切换账号", "Switch account")
         }
         setupSwitchBallTouch()
@@ -1718,7 +1733,7 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val prefs = switchBallPrefs()
-        val size = dp(48)
+        val size = dp(SWITCH_BALL_SIZE_DP)
         val x = if (prefs.contains("x")) {
             prefs.getInt("x", 0)
         } else {
@@ -1733,17 +1748,77 @@ class AccountWebActivity : AppCompatActivity() {
             x.coerceIn(0, maxOf(0, rootLayout.width - size)),
             y.coerceIn(0, maxOf(0, rootLayout.height - size)),
         )
+        scheduleSwitchBallIdle()
     }
 
     private fun clampSwitchBallPosition() {
         if (!::switchBall.isInitialized || !::rootLayout.isInitialized) return
         if (rootLayout.width == 0 || rootLayout.height == 0) return
         val lp = switchBall.layoutParams as? FrameLayout.LayoutParams ?: return
-        val size = dp(48)
+        val size = dp(SWITCH_BALL_SIZE_DP)
         moveSwitchBall(
             lp.leftMargin.coerceIn(0, maxOf(0, rootLayout.width - size)),
             lp.topMargin.coerceIn(0, maxOf(0, rootLayout.height - size)),
         )
+        // 旋转/键盘导致尺寸变化时，隐藏偏移按新宽度重算（不播动画）。
+        if (switchBallHidden) applySwitchBallHiddenOffset(animate = false)
+    }
+
+    // 无操作约 3 秒后贴边隐藏，只露约 1/3 并变淡；触摸/拖动/切账号/
+    // 弹窗关闭等交互都会经 wakeSwitchBall 或 scheduleSwitchBallIdle 重置计时。
+    private fun scheduleSwitchBallIdle() {
+        if (!::switchBall.isInitialized) return
+        uiHandler.removeCallbacks(switchBallIdleRunnable)
+        uiHandler.postDelayed(switchBallIdleRunnable, SWITCH_BALL_IDLE_HIDE_MS)
+    }
+
+    private fun cancelSwitchBallIdle() {
+        uiHandler.removeCallbacks(switchBallIdleRunnable)
+    }
+
+    private fun hideSwitchBallToEdge() {
+        if (!::switchBall.isInitialized || !::rootLayout.isInitialized) return
+        if (switchBall.visibility != View.VISIBLE || rootLayout.width == 0) return
+        switchBallHidden = true
+        applySwitchBallHiddenOffset(animate = true)
+    }
+
+    private fun applySwitchBallHiddenOffset(animate: Boolean) {
+        val lp = switchBall.layoutParams as? FrameLayout.LayoutParams ?: return
+        val size = dp(SWITCH_BALL_SIZE_DP)
+        val exposed = size / 3
+        val centerX = lp.leftMargin + size / 2
+        val targetTx = if (centerX < rootLayout.width / 2) {
+            (exposed - (lp.leftMargin + size)).toFloat()
+        } else {
+            ((rootLayout.width - exposed) - lp.leftMargin).toFloat()
+        }
+        if (animate) {
+            switchBall.animate()
+                .translationX(targetTx)
+                .alpha(SWITCH_BALL_HIDDEN_ALPHA)
+                .setDuration(250)
+                .start()
+        } else {
+            switchBall.animate().cancel()
+            switchBall.translationX = targetTx
+            switchBall.alpha = SWITCH_BALL_HIDDEN_ALPHA
+        }
+    }
+
+    // 恢复完整显示并重置 idle 计时。隐藏状态下第一次点击只恢复、
+    // 不弹账号列表，避免误触切换（见 setupSwitchBallTouch）。
+    private fun wakeSwitchBall() {
+        if (!::switchBall.isInitialized) return
+        if (switchBallHidden) {
+            switchBallHidden = false
+            switchBall.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setDuration(200)
+                .start()
+        }
+        scheduleSwitchBallIdle()
     }
 
     private fun saveSwitchBallPosition() {
@@ -1761,6 +1836,7 @@ class AccountWebActivity : AppCompatActivity() {
         var startMarginX = 0
         var startMarginY = 0
         var dragged = false
+        var downWhileHidden = false
         switchBall.setOnTouchListener { _, event ->
             val lp = switchBall.layoutParams as FrameLayout.LayoutParams
             when (event.actionMasked) {
@@ -1770,6 +1846,12 @@ class AccountWebActivity : AppCompatActivity() {
                     startMarginX = lp.leftMargin
                     startMarginY = lp.topMargin
                     dragged = false
+                    downWhileHidden = switchBallHidden
+                    // 按下即恢复完整显示；手指按住期间不计时（松手再计），
+                    // 避免按住不动超过 3 秒时球在手指下自己滑走。
+                    // 隐藏状态下这一次点击只恢复、不弹列表（见 ACTION_UP）。
+                    wakeSwitchBall()
+                    cancelSwitchBallIdle()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -1777,9 +1859,16 @@ class AccountWebActivity : AppCompatActivity() {
                     val dy = event.rawY - downRawY
                     if (!dragged && (kotlin.math.abs(dx) > dp(8) || kotlin.math.abs(dy) > dp(8))) {
                         dragged = true
+                        // 拖动期间不触发贴边隐藏，并清掉恢复动画的残余偏移，
+                        // 避免 translationX 与 margin 叠加导致位置跳变。
+                        cancelSwitchBallIdle()
+                        switchBall.animate().cancel()
+                        switchBall.translationX = 0f
+                        switchBall.alpha = 1f
+                        switchBallHidden = false
                     }
                     if (dragged) {
-                        val size = dp(48)
+                        val size = dp(SWITCH_BALL_SIZE_DP)
                         moveSwitchBall(
                             (startMarginX + dx.toInt())
                                 .coerceIn(0, maxOf(0, rootLayout.width - size)),
@@ -1791,10 +1880,15 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (!dragged && event.actionMasked == MotionEvent.ACTION_UP) {
-                        showAccountSwitchDialog()
+                        if (downWhileHidden) {
+                            // 隐藏状态下第一次点击只恢复显示，再点才弹列表。
+                            scheduleSwitchBallIdle()
+                        } else {
+                            showAccountSwitchDialog()
+                        }
                     } else if (dragged) {
                         // 松手吸附到左右边缘。
-                        val size = dp(48)
+                        val size = dp(SWITCH_BALL_SIZE_DP)
                         val centerX = lp.leftMargin + size / 2
                         val snappedX = if (centerX < rootLayout.width / 2) {
                             dp(8)
@@ -1808,8 +1902,11 @@ class AccountWebActivity : AppCompatActivity() {
                                 switchBall.translationX = 0f
                                 moveSwitchBall(snappedX, lp.topMargin)
                                 saveSwitchBallPosition()
+                                scheduleSwitchBallIdle()
                             }
                             .start()
+                    } else {
+                        scheduleSwitchBallIdle()
                     }
                     true
                 }
@@ -1829,6 +1926,18 @@ class AccountWebActivity : AppCompatActivity() {
         if (!::switchBall.isInitialized) return
         val alias = displayAlias(spec.alias, spec.providerId, spec.uuid)
         switchBall.text = alias.firstOrNull()?.toString() ?: "⇄"
+        // 切账号后恢复完整显示并重置 idle 计时。
+        wakeSwitchBall()
+    }
+
+    private fun refreshCurrentPage() {
+        if (isFinishing || isDestroyed) return
+        val target = mainWebView ?: return
+        if (target.url.isNullOrBlank()) {
+            currentSpec?.let { target.loadUrl(it.entryUrl) }
+        } else {
+            target.reload()
+        }
     }
 
     private fun showAccountSwitchDialog() {
@@ -1836,7 +1945,9 @@ class AccountWebActivity : AppCompatActivity() {
         val entries = AccountSessionCoordinator.recentAccounts()
         val current = currentSpec
         val currentSuffix = AccountSessionLanguage.text("（当前）", " (current)")
-        val labels = entries.map { entry ->
+        // 第一项固定为刷新当前页（⟳ 前缀与账号项区分），其后是最近账号。
+        val refreshLabel = AccountSessionLanguage.text("⟳ 刷新当前页", "⟳ Refresh current page")
+        val accountLabels = entries.map { entry ->
             val name = displayAlias(entry.alias, entry.providerId, entry.uuid)
             if (current != null && entry.providerId == current.providerId &&
                 entry.uuid == current.uuid
@@ -1845,20 +1956,26 @@ class AccountWebActivity : AppCompatActivity() {
             } else {
                 name
             }
-        }.toTypedArray()
-        val builder = AlertDialog.Builder(this)
-            .setTitle(AccountSessionLanguage.text("切换账号", "Switch account"))
-        if (labels.isEmpty()) {
-            builder.setMessage(
+        }
+        val labels = if (accountLabels.isEmpty()) {
+            listOf(
+                refreshLabel,
                 AccountSessionLanguage.text(
                     "还没有可切换的账号，先从账号列表打开一个账号。",
                     "No recent accounts yet. Open one from the account list first.",
                 ),
             )
-            builder.setPositiveButton(AccountSessionLanguage.text("知道了", "OK"), null)
         } else {
-            builder.setItems(labels) { _, which ->
-                val entry = entries.getOrNull(which) ?: return@setItems
+            listOf(refreshLabel) + accountLabels
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(AccountSessionLanguage.text("切换账号", "Switch account"))
+            .setItems(labels) { _, which ->
+                if (which == 0) {
+                    refreshCurrentPage()
+                    return@setItems
+                }
+                val entry = entries.getOrNull(which - 1) ?: return@setItems
                 if (current != null && entry.providerId == current.providerId &&
                     entry.uuid == current.uuid
                 ) {
@@ -1866,8 +1983,12 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 AccountSessionCoordinator.emitSwitchAccountRequested(entry.providerId, entry.uuid)
             }
-        }
-        builder.show()
+            .setNegativeButton(AccountSessionLanguage.text("取消", "Cancel"), null)
+            // 弹窗关闭后重置 idle 计时（点刷新/切账号/取消都走这里）。
+            .setOnDismissListener { scheduleSwitchBallIdle() }
+            .show()
+        // 弹窗打开期间不要贴边隐藏，关弹窗时再重新计时。
+        cancelSwitchBallIdle()
     }
 
     private fun supportsMultiProfile(): Boolean =
@@ -2395,7 +2516,10 @@ class AccountWebActivity : AppCompatActivity() {
                 popupDomainLabel.text = AccountSessionLanguage.text("认证域名 · $host", "Sign-in domain · $host")
                 popupOverlayRoot.visibility = View.VISIBLE
                 // 登录弹窗期间藏起悬浮球，避免挡操作。
-                if (::switchBall.isInitialized) switchBall.visibility = View.GONE
+                if (::switchBall.isInitialized) {
+                    switchBall.visibility = View.GONE
+                    cancelSwitchBallIdle()
+                }
                 view.visibility = View.VISIBLE
                 view.isFocusable = true
                 view.isFocusableInTouchMode = true
@@ -2689,7 +2813,10 @@ class AccountWebActivity : AppCompatActivity() {
         popupInputEnabled = false
         isConnectorOAuthPopup = false
         popupOverlayRoot.visibility = View.GONE
-        if (::switchBall.isInitialized) switchBall.visibility = View.VISIBLE
+        if (::switchBall.isInitialized) {
+            switchBall.visibility = View.VISIBLE
+            wakeSwitchBall()
+        }
         popupDomainLabel.text = ""
         popupWebContainer.removeAllViews()
         popup?.setDownloadListener(null)
