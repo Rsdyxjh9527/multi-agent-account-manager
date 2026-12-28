@@ -627,6 +627,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   // Muse-only personal build: do not check upstream updates.
   let current_version = app.package_info().version.to_string();
   return Ok(UpdateCheckResult {
+    edition: current_edition().to_string(),
     current_version: current_version.clone(),
     latest_version: current_version,
     has_update: false,
@@ -652,6 +653,8 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   });
   #[allow(unreachable_code)]
   let current_version = app.package_info().version.to_string();
+  let edition = current_edition();
+  let want_community = edition == "community";
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
 
