@@ -129,6 +129,7 @@ import type {
   CloudAccountDevicesResponse,
   LanSyncShareInfo,
   LotteryCurrentPayload,
+  LotteryRoundEntry,
   LotteryJoinResult,
   LotteryWinItem,
   ManagerSnapshot,
@@ -578,20 +579,12 @@ function resolveAccountPoolSummary(
 }
 
 function resolveProxyPoolTestProviderId(
-  selected: AccountKey[],
-  fallback: ProviderId,
-  isSubTab: boolean,
-  providers: ProviderInfo[]
-): ProviderId {
-  if (selected.length > 0) {
-    const overseas = selected.find((a) => a.providerId !== "xiaodou");
-    return overseas ? overseas.providerId : selected[0].providerId;
-  }
-  if (isSubTab && fallback === "xiaodou") {
-    const overseasProvider = providers.find((p) => p.id !== "xiaodou");
-    return overseasProvider ? overseasProvider.id : fallback;
-  }
-  return fallback;
+  _selected: AccountKey[],
+  _fallback: ProviderId,
+  _isSubTab: boolean,
+  _providers: ProviderInfo[]
+): string {
+  return "generic";
 }
 
 async function refreshProxyHealth(providerId: ProviderId): Promise<void> {
@@ -989,6 +982,7 @@ type ModalMode =
       kind: "sponsors";
       category: string;
       loading: boolean;
+      orderedIds?: string[];
       error?: string;
     }
   | {
@@ -996,6 +990,7 @@ type ModalMode =
       tab: "lottery" | "wins";
       loading: boolean;
       joining?: boolean;
+      joiningRoundId?: string | null;
       refreshingPro?: boolean;
       claimingWinId?: string;
       revealedWinIds?: string[];
@@ -5183,22 +5178,23 @@ function renderGlobalNoticeStrip(mode: "desktop" | "mobile"): string {
     `;
   }
   const lt = welfareState.lottery;
-  const round = lt?.round;
-  if (round && round.status === "open" && !lt?.joined) {
-    const dismissed = new Set(loadStringSetStorage(DISMISSED_LOTTERY_BANNER_KEY));
-    if (!dismissed.has(round.id)) {
-      const roundTitle = getLanguage() === "en" && round.titleEn?.trim() ? round.titleEn : round.title;
-      return `
-        <div class="global-notice-strip is-lottery ${mode === "mobile" ? "is-mobile" : ""}" role="status">
-          <span class="global-notice-icon">🎁</span>
-          <span class="global-notice-text" title="${escapeHtml(roundTitle)}">${tHtml("新福利抽奖进行中：{0}", escapeHtml(roundTitle))}</span>
-          <div class="global-notice-ops">
-            <button class="global-notice-act" data-open-lottery-from-notice="${escapeHtml(round.id)}" type="button">${tHtml("去报名")}</button>
-            <button class="global-notice-close" data-dismiss-notice-lottery="${escapeHtml(round.id)}" type="button" aria-label="${tHtml("关闭")}">×</button>
-          </div>
+  const dismissed = new Set(loadStringSetStorage(DISMISSED_LOTTERY_BANNER_KEY));
+  const openEntry = getLotteryRounds(lt).find(
+    (e) => e.round.status === "open" && !e.joined && !dismissed.has(e.round.id)
+  );
+  if (openEntry) {
+    const round = openEntry.round;
+    const roundTitle = getLanguage() === "en" && round.titleEn?.trim() ? round.titleEn : round.title;
+    return `
+      <div class="global-notice-strip is-lottery ${mode === "mobile" ? "is-mobile" : ""}" role="status">
+        <span class="global-notice-icon">🎁</span>
+        <span class="global-notice-text" title="${escapeHtml(roundTitle)}">${tHtml("新福利抽奖进行中：{0}", escapeHtml(roundTitle))}</span>
+        <div class="global-notice-ops">
+          <button class="global-notice-act" data-open-lottery-from-notice="${escapeHtml(round.id)}" type="button">${tHtml("去报名")}</button>
+          <button class="global-notice-close" data-dismiss-notice-lottery="${escapeHtml(round.id)}" type="button" aria-label="${tHtml("关闭")}">×</button>
         </div>
-      `;
-    }
+      </div>
+    `;
   }
   return "";
 }
@@ -6163,8 +6159,30 @@ function getUnclaimedWinsCount(): number {
   return Math.max(0, welfareState.unclaimedCount || welfareState.lottery?.unclaimedCount || 0);
 }
 
+function getLotteryRounds(lt: LotteryCurrentPayload | null): LotteryRoundEntry[] {
+  if (!lt) return [];
+  if (Array.isArray(lt.rounds) && lt.rounds.length > 0) {
+    return lt.rounds;
+  }
+  if (lt.round) {
+    return [
+      {
+        round: lt.round,
+        previewMode: lt.previewMode,
+        needEmailBind: lt.needEmailBind,
+        joined: lt.joined,
+        eligible: lt.eligible,
+        ineligibleReason: lt.ineligibleReason,
+        myWin: lt.myWin,
+        winners: lt.winners ?? [],
+      },
+    ];
+  }
+  return [];
+}
+
 function hasActiveLotteryRound(): boolean {
-  return Boolean(welfareState.lottery?.round);
+  return getLotteryRounds(welfareState.lottery).length > 0;
 }
 
 function hasTopbarWelfareEntry(): boolean {
@@ -6172,16 +6190,20 @@ function hasTopbarWelfareEntry(): boolean {
 }
 
 function getLotterySeenToken(lt: LotteryCurrentPayload | null): string {
-  if (!lt?.round) return "";
-  return `${lt.round.id}:${lt.round.status}`;
+  const rounds = getLotteryRounds(lt);
+  if (rounds.length === 0) return "";
+  return rounds.map((e) => `${e.round.id}:${e.round.status}`).join("|");
 }
 
 function isLotteryUnread(): boolean {
   const lt = welfareState.lottery;
-  if (!lt?.round) return false;
-  const shouldNotify =
-    lt.round.status === "open" ||
-    (lt.round.status === "drawn" && (lt.joined || Boolean(lt.myWin)));
+  const rounds = getLotteryRounds(lt);
+  if (rounds.length === 0) return false;
+  const shouldNotify = rounds.some(
+    (e) =>
+      e.round.status === "open" ||
+      (e.round.status === "drawn" && (e.joined || Boolean(e.myWin)))
+  );
   if (!shouldNotify) return false;
   const tok = getLotterySeenToken(lt);
   try {
@@ -6222,22 +6244,21 @@ function getWelfareEntryDisplay(): { text: string; badge: string; badgeKind: "li
   if (!hasRound && unclaimed <= 0) return null;
 
   const lt = welfareState.lottery;
+  const rounds = getLotteryRounds(lt);
   let badge = "";
   let badgeKind: "live" | "win" | "accent" | "" = "";
   if (unclaimed > 0) {
     badge = unclaimed > 1 ? t("待领 {0}", unclaimed) : t("待领奖");
     badgeKind = "win";
-  } else if (lt?.previewMode) {
+  } else if (lt?.previewMode || rounds.some((e) => e.previewMode)) {
     badge = t("预览");
     badgeKind = "accent";
-  } else if (lt?.round) {
-    if (lt.round.status === "open" && !lt.joined) {
-      badge = t("抽奖中");
-      badgeKind = "live";
-    } else if (lt.round.status === "drawn" && lt.joined && isLotteryUnread()) {
-      badge = t("已开奖");
-      badgeKind = "accent";
-    }
+  } else if (rounds.some((e) => e.round.status === "open" && !e.joined)) {
+    badge = t("抽奖中");
+    badgeKind = "live";
+  } else if (rounds.some((e) => e.round.status === "drawn" && e.joined) && isLotteryUnread()) {
+    badge = t("已开奖");
+    badgeKind = "accent";
   }
 
   if (hasRound) {
@@ -6371,23 +6392,55 @@ async function refreshWelfareData(force = false, silent = true): Promise<void> {
   return task;
 }
 
+function orderSponsorsWeighted(items: SponsorItem[]): SponsorItem[] {
+  const pool = items.slice();
+  const out: SponsorItem[] = [];
+  while (pool.length > 0) {
+    const total = pool.reduce((sum, it) => sum + Math.max(1, Number(it.weight) || 100), 0);
+    let r = Math.random() * total;
+    let pick = pool.length - 1;
+    for (let i = 0; i < pool.length; i += 1) {
+      r -= Math.max(1, Number(pool[i].weight) || 100);
+      if (r <= 0) {
+        pick = i;
+        break;
+      }
+    }
+    out.push(pool.splice(pick, 1)[0]);
+  }
+  return out;
+}
+
+function applySponsorOrder(items: SponsorItem[], orderedIds?: string[]): SponsorItem[] {
+  if (!orderedIds || orderedIds.length === 0) return items;
+  const rank = new Map<string, number>();
+  orderedIds.forEach((id, idx) => rank.set(id, idx));
+  return items
+    .map((it, idx) => ({ it, idx, r: rank.has(it.id) ? (rank.get(it.id) as number) : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => (a.r !== b.r ? a.r - b.r : a.idx - b.idx))
+    .map((x) => x.it);
+}
+
 async function openSponsorsModal(force = false): Promise<void> {
-  trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+  const initialItems = getActiveWelfareSponsors();
+  trackSponsorImpressions(initialItems, "welfare");
   await setModal({
     kind: "sponsors",
     category: "all",
     loading: !welfareState.loaded || force,
+    orderedIds: orderSponsorsWeighted(initialItems).map((it) => it.id),
   });
 
   if (!welfareState.loaded || force) {
     await refreshWelfareData(force, false);
     if (modal.kind === "sponsors") {
-      const nextHasSp = getActiveWelfareSponsors().length > 0;
-      if (!nextHasSp) {
+      const nextItems = getActiveWelfareSponsors();
+      if (nextItems.length === 0) {
         await setModal({ kind: "none" });
         return;
       }
-      trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+      trackSponsorImpressions(nextItems, "welfare");
+      modal.orderedIds = orderSponsorsWeighted(nextItems).map((it) => it.id);
       modal.loading = false;
       rerenderPreservingScroll();
     }
@@ -6721,15 +6774,12 @@ function renderSponsorCardsHtml(
               : "";
             return `
               <div class="welfare-sponsor-card is-poster-only ${sp.featured && !compact ? "is-featured" : ""}">
-                <div class="welfare-sponsor-poster-head">
-                  <span class="welfare-sponsor-poster-title">${escapeHtml(sp.name)}${sp.category ? ` · ${escapeHtml(sp.category)}` : ""}</span>
-                  <div class="welfare-sponsor-poster-tags">
-                    ${previewBadgeHtml}
-                    <span class="sp-zone-ad-tag">${tHtml("广告")}</span>
-                  </div>
-                </div>
                 <button class="welfare-sponsor-poster-btn" data-sponsor-visit="${escapeHtml(sp.linkUrl)}" data-sponsor-id="${escapeHtml(sp.id)}" data-sponsor-slot="${slot}" data-sponsor-coupon="${escapeHtml(sp.couponCode || "")}" title="${escapeHtml(sp.name)}${sp.tagline ? ` · ${escapeHtml(sp.tagline)}` : ""}" type="button">
                   <img src="${escapeHtml(cardBannerUrl)}" alt="${escapeHtml(sp.name)}" class="welfare-sponsor-poster-img" draggable="false" />
+                  <div class="welfare-sponsor-poster-overlay-tags">
+                    ${previewBadgeHtml}
+                    <span class="welfare-sponsor-poster-ad-pill">${tHtml("广告")}</span>
+                  </div>
                 </button>
                 ${posterCouponHtml}
               </div>
@@ -11972,7 +12022,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "sponsors") {
     const spPayload = welfareState.sponsors;
-    const spItems = getActiveWelfareSponsors();
+    const spItems = applySponsorOrder(getActiveWelfareSponsors(), modal.orderedIds);
     const modalTitle = spPayload?.title || t("赞助商");
     const modalSubtitle = (spPayload?.subtitle ?? "").trim();
 
@@ -12011,7 +12061,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${escapeHtml(modalTitle)}${previewPillHtml}</div>
           ${modalSubtitle ? `<div class="modal-desc">${escapeHtml(modalSubtitle)}</div>` : ""}
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(tBackend(modal.error))}</div>` : ""}
-          <div class="welfare-modal-scroll">${bodyHtml}</div>
+          <div class="welfare-modal-scroll-wrap">
+            <div id="sponsors-modal-scroll" class="welfare-modal-scroll">${bodyHtml}</div>
+            <div id="sponsors-scroll-more-hint" class="welfare-scroll-more-hint" hidden><span>↓ ${tHtml("滑动查看更多")}</span></div>
+          </div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
             <button id="sponsors-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新")}</button>
@@ -12272,14 +12325,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
         `;
       } else {
-        bodyHtml = `
-          <div class="welfare-wins-section">
-            ${myWins.map((w) => renderWinCard(w, Boolean(lt?.round && w.roundId === lt.round.id))).join("")}
-          </div>
-        `;
-      }
+      const rounds = getLotteryRounds(lt);
+      const activeRoundIds = new Set(rounds.map((e) => e.round.id));
+      bodyHtml = `
+        <div class="welfare-wins-section">
+          ${myWins.map((w) => renderWinCard(w, activeRoundIds.has(w.roundId))).join("")}
+        </div>
+      `;
+    }
     } else {
-      const round = lt?.round ?? null;
+      const rounds = getLotteryRounds(lt);
       const statusMap: Record<string, { label: string; cls: string }> = {
         open: { label: t("报名中"), cls: "open" },
         upcoming: { label: t("即将开始"), cls: "warn" },
@@ -12287,8 +12342,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         drawn: { label: t("已开奖"), cls: "drawn" },
       };
 
-      let roundHtml = "";
-      if (round) {
+      let emailBindRendered = false;
+      const cardsHtml = rounds.map((entry) => {
+        const round = entry.round;
         const st = statusMap[round.status] ?? { label: round.status, cls: "drawn" };
         const startText = formatWelfareDateTime(round.startAtMs);
         const drawText = formatWelfareDateTime(round.drawAtMs);
@@ -12313,48 +12369,52 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
 
         let actionHtml = "";
         let emailBindHtml = "";
+        const isJoiningThis = Boolean(wfModal.joining && wfModal.joiningRoundId === round.id);
         if (round.status === "open") {
           if (!loggedIn) {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="modal-hint" style="margin:0">${tHtml("登录Muse管家账号后即可免费报名")}</span>
-                <button id="welfare-open-account-btn" class="btn primary mini-test-btn" type="button">${tHtml("登录后报名")}</button>
+                <button class="btn primary mini-test-btn" data-welfare-open-account="1" type="button">${tHtml("登录后报名")}</button>
               </div>
             `;
-          } else if (lt?.joined) {
+          } else if (entry.joined) {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="welfare-ok-text">✓ ${tHtml("你已成功报名，等待开奖结果")}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("已报名")}</button>
               </div>
             `;
-          } else if (lt?.needEmailBind) {
-            const emailCdLeft = getWelfareEmailCodeCooldownLeftSec();
+          } else if (entry.needEmailBind) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt.ineligibleReason ? tBackend(lt.ineligibleReason) : t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(entry.ineligibleReason ? tBackend(entry.ineligibleReason) : t("请先完善个人信息（绑定并验证邮箱）后再参与抽奖"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
-            emailBindHtml = `
-              <div class="welfare-email-box">
-                <div class="welfare-email-title">${tHtml("请先完善个人信息：绑定并验证邮箱后解锁抽奖")}</div>
-                <div class="sync-inline-row">
-                  <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(modal.emailDraft)}" ${modal.emailSending || modal.emailBinding ? "disabled" : ""} />
-                  <button id="welfare-send-email-code-btn" class="btn mini-test-btn${modal.emailSending ? " is-busy" : ""}${!modal.emailSending && emailCdLeft > 0 ? " is-countdown" : ""}" type="button" ${modal.emailSending || modal.emailBinding || emailCdLeft > 0 ? "disabled" : ""}>${modal.emailSending ? t("发送中...") : emailCdLeft > 0 ? t("{0}s 后重发", emailCdLeft) : t("发送验证码")}</button>
+            if (!emailBindRendered) {
+              emailBindRendered = true;
+              const emailCdLeft = getWelfareEmailCodeCooldownLeftSec();
+              emailBindHtml = `
+                <div class="welfare-email-box">
+                  <div class="welfare-email-title">${tHtml("请先完善个人信息：绑定并验证邮箱后解锁抽奖")}</div>
+                  <div class="sync-inline-row">
+                    <input id="welfare-email-input" class="modal-input" type="email" maxlength="120" placeholder="${tHtml("输入常用邮箱地址")}" value="${escapeHtml(wfModal.emailDraft)}" ${wfModal.emailSending || wfModal.emailBinding ? "disabled" : ""} />
+                    <button id="welfare-send-email-code-btn" class="btn mini-test-btn${wfModal.emailSending ? " is-busy" : ""}${!wfModal.emailSending && emailCdLeft > 0 ? " is-countdown" : ""}" type="button" ${wfModal.emailSending || wfModal.emailBinding || emailCdLeft > 0 ? "disabled" : ""}>${wfModal.emailSending ? t("发送中...") : emailCdLeft > 0 ? t("{0}s 后重发", emailCdLeft) : t("发送验证码")}</button>
+                  </div>
+                  ${renderTurnstileBlock("welfare_email", "email_send")}
+                  <div class="sync-inline-row">
+                    <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(wfModal.emailCodeDraft)}" ${wfModal.emailBinding ? "disabled" : ""} />
+                    <button id="welfare-bind-email-btn" class="btn primary mini-test-btn${wfModal.emailBinding ? " is-busy" : ""}" type="button" ${wfModal.emailBinding ? "disabled" : ""}>${wfModal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
+                  </div>
+                  ${wfModal.emailHint ? `<div class="relay-proxy-status">${escapeHtml(wfModal.emailHint)}</div>` : ""}
                 </div>
-                ${renderTurnstileBlock("welfare_email", "email_send")}
-                <div class="sync-inline-row">
-                  <input id="welfare-email-code-input" class="modal-input" maxlength="16" placeholder="${tHtml("输入邮件收到的 6 位验证码")}" value="${escapeHtml(modal.emailCodeDraft)}" ${modal.emailBinding ? "disabled" : ""} />
-                  <button id="welfare-bind-email-btn" class="btn primary mini-test-btn${modal.emailBinding ? " is-busy" : ""}" type="button" ${modal.emailBinding ? "disabled" : ""}>${modal.emailBinding ? t("验证中...") : t("验证并绑定")}</button>
-                </div>
-                ${modal.emailHint ? `<div class="relay-proxy-status">${escapeHtml(modal.emailHint)}</div>` : ""}
-              </div>
-            `;
-          } else if (!lt?.eligible) {
+              `;
+            }
+          } else if (!entry.eligible) {
             actionHtml = `
               <div class="welfare-cta-row">
-                <span class="welfare-warn-text">${escapeHtml(lt?.ineligibleReason ? tBackend(lt.ineligibleReason) : t("暂不满足本期参与条件"))}</span>
+                <span class="welfare-warn-text">${escapeHtml(entry.ineligibleReason ? tBackend(entry.ineligibleReason) : t("暂不满足本期参与条件"))}</span>
                 <button class="btn mini-test-btn" type="button" disabled>${tHtml("暂不可报名")}</button>
               </div>
             `;
@@ -12362,7 +12422,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             actionHtml = `
               <div class="welfare-cta-row">
                 <span class="modal-hint" style="margin:0">${tHtml("免费参与 · 每账号限报名 1 次")}</span>
-                <button id="welfare-join-lottery-btn" class="btn primary mini-test-btn${modal.joining ? " is-busy" : ""}" type="button" ${modal.joining ? "disabled" : ""}>${modal.joining ? t("报名中...") : t("立即免费报名")}</button>
+                <button class="btn primary mini-test-btn${isJoiningThis ? " is-busy" : ""}" data-join-lottery-round="${escapeHtml(round.id)}" type="button" ${wfModal.joining ? "disabled" : ""}>${isJoiningThis ? t("报名中...") : t("立即免费报名")}</button>
               </div>
             `;
           }
@@ -12376,26 +12436,26 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         } else if (round.status === "closed") {
           actionHtml = `
             <div class="welfare-cta-row">
-              <span class="modal-hint" style="margin:0">${lt?.joined ? tHtml("你已报名，正在等待开奖") : tHtml("本期报名已截止，等待开奖")}</span>
+              <span class="modal-hint" style="margin:0">${entry.joined ? tHtml("你已报名，正在等待开奖") : tHtml("本期报名已截止，等待开奖")}</span>
               <button class="btn mini-test-btn" type="button" disabled>${tHtml("待开奖")}</button>
             </div>
           `;
         } else {
           actionHtml = `
             <div class="welfare-cta-row">
-              <span class="modal-hint" style="margin:0">${lt?.myWin ? tHtml("恭喜你在本期中奖！") : tHtml("本期已开奖，下期开启后自动提醒")}</span>
-              ${lt?.myWin ? `<button class="btn primary mini-test-btn" data-welfare-tab="wins" type="button">${tHtml("前往领奖")}</button>` : `<button class="btn mini-test-btn" type="button" disabled>${tHtml("已开奖")}</button>`}
+              <span class="modal-hint" style="margin:0">${entry.myWin ? tHtml("恭喜你在本期中奖！") : tHtml("本期已开奖，下期开启后自动提醒")}</span>
+              ${entry.myWin ? `<button class="btn primary mini-test-btn" data-welfare-tab="wins" type="button">${tHtml("前往领奖")}</button>` : `<button class="btn mini-test-btn" type="button" disabled>${tHtml("已开奖")}</button>`}
             </div>
           `;
         }
 
         const winnersHtml =
-          round.status === "drawn" && lt && lt.winners.length > 0
+          round.status === "drawn" && entry.winners.length > 0
             ? `
               <div class="welfare-winners-box">
-                <div class="welfare-section-label">${tHtml("本期中奖公示")} (${lt.winners.length})</div>
+                <div class="welfare-section-label">${tHtml("本期中奖公示")} (${entry.winners.length})</div>
                 <div class="welfare-winners-grid">
-                  ${lt.winners
+                  ${entry.winners
                     .map(
                       (w) => `
                         <div class="welfare-winner-row">
@@ -12410,10 +12470,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             `
             : "";
 
-        roundHtml = `
+        return `
           <div class="welfare-lottery-card">
             <div class="welfare-lottery-head">
-              <div class="welfare-lottery-title">${escapeHtml(pickLocalizedText(round.title, round.titleEn))}</div>
+              <div class="welfare-lottery-title">${escapeHtml(pickLocalizedText(round.title, round.titleEn))}${entry.previewMode ? ` <span class="welfare-preview-pill">${tHtml("仅管理员")}</span>` : ""}</div>
               <span class="welfare-status-tag ${st.cls}">${escapeHtml(st.label)}</span>
             </div>
             ${round.description || round.descriptionEn ? `<div class="welfare-sponsor-tagline">${escapeHtml(pickLocalizedText(round.description, round.descriptionEn))}</div>` : ""}
@@ -12426,22 +12486,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${actionHtml}
             ${emailBindHtml}
           </div>
-          ${lt?.myWin ? renderWinCard(lt.myWin, true) : ""}
+          ${entry.myWin ? renderWinCard(entry.myWin, true) : ""}
           ${winnersHtml}
         `;
-      }
+      }).join("");
 
-      bodyHtml = `<div class="welfare-lottery-wrap">${roundHtml}</div>`;
+      bodyHtml = `<div class="welfare-lottery-wrap">${cardsHtml}</div>`;
     }
 
+    const lotteryRoundsList = getLotteryRounds(lt);
+    const hasOpenUnjoined = lotteryRoundsList.some((e) => e.round.status === "open" && !e.joined);
     const tabsHtml = showTabs
       ? `
         <div class="welfare-tabs" role="tablist">
           ${
             hasRound
               ? `<button class="welfare-tab ${activeTab === "lottery" ? "active" : ""}" data-welfare-tab="lottery" type="button" role="tab" aria-selected="${activeTab === "lottery"}">
-                   <span>${tHtml("福利抽奖")}</span>
-                   ${lt?.round?.status === "open" && !lt.joined ? `<span class="welfare-entry-badge live">${tHtml("进行中")}</span>` : ""}
+                   <span>${tHtml("福利抽奖")}${lotteryRoundsList.length > 1 ? ` (${lotteryRoundsList.length})` : ""}</span>
+                   ${hasOpenUnjoined ? `<span class="welfare-entry-badge live">${tHtml("进行中")}</span>` : ""}
                  </button>`
               : ""
           }
@@ -17320,14 +17382,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   if (modal.kind === "announcements") {
     const items = welfareState.announcements?.items ?? [];
     const unclaimed = getUnclaimedWinsCount();
-    const ltRound = welfareState.lottery?.round;
+    const ltOpenEntry = getLotteryRounds(welfareState.lottery).find((e) => e.round.status === "open" && !e.joined);
+    const ltRound = ltOpenEntry?.round ?? null;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card acc-group-mgr-card">
           <div class="modal-title">${tHtml("公告中心")}</div>
           <div class="acc-group-mgr-body">
             ${
-              unclaimed > 0 || (ltRound && ltRound.status === "open" && !welfareState.lottery?.joined)
+              unclaimed > 0 || ltRound
                 ? `
                   <div class="global-notice-strip is-lottery in-modal">
                     <span class="global-notice-icon">🎁</span>
@@ -24752,6 +24815,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   }
 
   if (modal.kind === "sponsors") {
+    const scrollEl = document.querySelector<HTMLElement>("#sponsors-modal-scroll");
+    const hintEl = document.querySelector<HTMLElement>("#sponsors-scroll-more-hint");
+    const updateScrollHint = () => {
+      if (!scrollEl || !hintEl) return;
+      const hasMore = scrollEl.scrollHeight - scrollEl.clientHeight - scrollEl.scrollTop > 12;
+      hintEl.hidden = !hasMore;
+    };
+    if (scrollEl && hintEl) {
+      scrollEl.addEventListener("scroll", updateScrollHint, { passive: true });
+      requestAnimationFrame(updateScrollHint);
+      updateScrollHint();
+    }
+
     document.querySelectorAll<HTMLButtonElement>("[data-sponsors-cat]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (modal.kind !== "sponsors") return;
@@ -24768,11 +24844,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       try {
         await refreshWelfareData(true, false);
         if (modal === cur) {
-          if (getActiveWelfareSponsors().length === 0) {
+          const nextItems = getActiveWelfareSponsors();
+          if (nextItems.length === 0) {
             await setModal({ kind: "none" });
             return;
           }
-          trackSponsorImpressions(getActiveWelfareSponsors(), "welfare");
+          trackSponsorImpressions(nextItems, "welfare");
+          cur.orderedIds = orderSponsorsWeighted(nextItems).map((it) => it.id);
         }
       } finally {
         if (modal === cur) {
@@ -24827,6 +24905,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#welfare-open-account-btn")?.addEventListener("click", () => {
       void openAccountModal();
+    });
+    document.querySelectorAll<HTMLButtonElement>("[data-welfare-open-account]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        void openAccountModal();
+      });
     });
 
     document.querySelector<HTMLInputElement>("#welfare-email-input")?.addEventListener("input", (ev) => {
@@ -24926,31 +25009,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
 
-    document.querySelector("#welfare-join-lottery-btn")?.addEventListener("click", async () => {
-      const cur = modal;
-      if (cur.kind !== "welfare" || cur.joining) return;
-      const roundId = welfareState.lottery?.round?.id ?? null;
-      cur.joining = true;
-      cur.error = undefined;
-      cur.message = undefined;
-      rerenderPreservingScroll();
-      try {
-        const res = await invoke<LotteryJoinResult>("join_lottery", { roundId });
-        trackFeature("lottery.join");
-        await refreshWelfareData(true, false);
-        if (modal === cur) {
-          cur.message = res.alreadyJoined ? t("你已报名本期抽奖") : t("报名成功，祝你好运！");
+    document.querySelectorAll<HTMLButtonElement>("[data-join-lottery-round]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        const cur = modal;
+        if (cur.kind !== "welfare" || cur.joining) return;
+        const roundId = (ev.currentTarget as HTMLButtonElement).dataset.joinLotteryRound ?? null;
+        if (!roundId) return;
+        cur.joining = true;
+        cur.joiningRoundId = roundId;
+        cur.error = undefined;
+        cur.message = undefined;
+        rerenderPreservingScroll();
+        try {
+          const res = await invoke<LotteryJoinResult>("join_lottery", { roundId });
+          trackFeature("lottery.join");
+          await refreshWelfareData(true, false);
+          if (modal === cur) {
+            cur.message = res.alreadyJoined ? t("你已报名本期抽奖") : t("报名成功，祝你好运！");
+          }
+        } catch (err) {
+          if (modal === cur) {
+            cur.error = String(err);
+          }
+        } finally {
+          if (modal === cur) {
+            cur.joining = false;
+            cur.joiningRoundId = null;
+            rerenderPreservingScroll();
+          }
         }
-      } catch (err) {
-        if (modal === cur) {
-          cur.error = String(err);
-        }
-      } finally {
-        if (modal === cur) {
-          cur.joining = false;
-          rerenderPreservingScroll();
-        }
-      }
+      });
     });
 
     document.querySelectorAll<HTMLButtonElement>("[data-welfare-copy]").forEach((btn) => {
